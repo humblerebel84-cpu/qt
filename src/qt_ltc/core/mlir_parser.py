@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from typing import Literal, cast
 
-from qt_ltc.core.constants import switch_case_bounds
+from qt_ltc.core.constants import (
+    ALLOWED_MLIR_OPS,
+    region_carrying_op_message,
+    switch_case_bounds,
+    unsupported_mlir_op_message,
+)
 from qt_ltc.core.errors import ErrorCode, LtcError
 from qt_ltc.core.hexfloat import parse_f64_literal
 from qt_ltc.core.mlir_lexer import Token, TokenKind, tokenize_mlir
@@ -501,25 +506,39 @@ class _MlirParser:
         op_tok = self._expect(TokenKind.IDENT)
         op_name = op_tok.value
 
+        if op_name != "return" and op_name not in ALLOWED_MLIR_OPS:
+            raise self._err(
+                unsupported_mlir_op_message(op_name),
+                tok=op_tok,
+                code=ErrorCode.QIR_UNLOWERABLE_OP,
+                invariant="CFG",
+                actual=op_name,
+            )
+
         if op_name in ("return", "func.return"):
             return self._parse_return_op(lhs_names)
-        if op_name == "scf.yield":
-            return self._parse_yield_op(lhs_names)
         if op_name == "cf.br":
             return self._parse_cf_br(lhs_names)
         if op_name == "cf.cond_br":
             return self._parse_cf_cond_br(lhs_names)
         if op_name == "cf.switch":
             return self._parse_cf_switch(lhs_names)
-        if op_name == "scf.if":
-            return self._parse_scf_if(lhs_names)
         if op_name == "ltc.cond_clifford":
             return self._parse_cond_clifford(lhs_names)
 
-        return self._parse_custom_op(op_name, lhs_names)
+        return self._parse_allowlisted_op(op_name, lhs_names)
 
     def _parse_generic_op(self, lhs_names: list[str]) -> MlirOp:
-        op_name = self._expect(TokenKind.STRING).value
+        op_tok = self._expect(TokenKind.STRING)
+        op_name = op_tok.value
+        if op_name not in ALLOWED_MLIR_OPS:
+            raise self._err(
+                unsupported_mlir_op_message(op_name),
+                tok=op_tok,
+                code=ErrorCode.QIR_UNLOWERABLE_OP,
+                invariant="CFG",
+                actual=op_name,
+            )
         self._expect(TokenKind.LPAREN)
         operands: list[str] = []
         while self._cur().kind != TokenKind.RPAREN:
@@ -537,14 +556,14 @@ class _MlirParser:
                     self._advance()
             self._expect(TokenKind.RBRACKET)
 
-        regions: list[MlirRegion] = []
         if self._cur().kind == TokenKind.LPAREN:
-            self._advance()
-            while self._cur().kind != TokenKind.RPAREN:
-                regions.append(self._parse_region())
-                if self._cur().kind == TokenKind.COMMA:
-                    self._advance()
-            self._expect(TokenKind.RPAREN)
+            raise self._err(
+                region_carrying_op_message(op_name),
+                tok=op_tok,
+                code=ErrorCode.QIR_UNLOWERABLE_OP,
+                invariant="CFG",
+                actual=op_name,
+            )
 
         attrs: dict[str, AttrValue] = {}
         if self._cur().kind == TokenKind.LBRACE:
@@ -560,14 +579,11 @@ class _MlirParser:
         self._expect(TokenKind.ARROW)
         res_types = self._parse_type_list_or_single()
         results = self._pair_results(lhs_names, res_types, op_name)
-        if op_name == "scf.if":
-            self._validate_scf_if_regions(regions)
         return MlirOp(
             op_name=op_name,
             results=results,
             operands=tuple(operands),
             attrs=_sort_attrs(attrs),
-            regions=tuple(regions),
             successors=tuple(successors),
         )
 
@@ -588,24 +604,6 @@ class _MlirParser:
                 self._advance()
                 self._parse_type()
         return MlirOp(op_name="func.return", results=(), operands=tuple(operands), attrs=())
-
-    def _parse_yield_op(self, lhs_names: list[str]) -> MlirOp:
-        if lhs_names:
-            raise self._err("scf.yield cannot define SSA results")
-        operands: list[str] = []
-        while self._cur().kind == TokenKind.PCT_IDENT:
-            operands.append(self._advance().value)
-            if self._cur().kind == TokenKind.COMMA:
-                self._advance()
-            else:
-                break
-        if self._cur().kind == TokenKind.COLON:
-            self._advance()
-            self._parse_type()
-            while self._cur().kind == TokenKind.COMMA:
-                self._advance()
-                self._parse_type()
-        return MlirOp(op_name="scf.yield", results=(), operands=tuple(operands), attrs=())
 
     def _parse_branch_args(self) -> list[str]:
         args: list[str] = []
@@ -732,74 +730,6 @@ class _MlirParser:
             successors=successors,
         )
 
-    def _validate_scf_if_regions(self, regions: list[MlirRegion]) -> None:
-        for reg_idx, reg in enumerate(regions):
-            if not reg.blocks:
-                raise self._err(
-                    f"scf.if region {reg_idx} must contain at least one block",
-                    code=ErrorCode.LTC_CFG_MALFORMED,
-                    invariant="CFG",
-                    expected=">= 1 block",
-                    actual="0",
-                )
-            for blk in reg.blocks:
-                if not blk.ops:
-                    raise self._err(
-                        f"Empty block {blk.label!r} in scf.if region {reg_idx}",
-                        code=ErrorCode.LTC_CFG_MALFORMED,
-                        invariant="CFG",
-                    )
-                for idx, op in enumerate(blk.ops[:-1]):
-                    if op.op_name in (
-                        "func.return",
-                        "cf.br",
-                        "cf.cond_br",
-                        "cf.switch",
-                        "scf.yield",
-                    ):
-                        raise self._err(
-                            f"Terminator op {op.op_name!r} at index {idx} in scf.if block {blk.label!r} must appear only at end of block",
-                            code=ErrorCode.LTC_CFG_MALFORMED,
-                            invariant="CFG",
-                        )
-                tail_op = blk.ops[-1].op_name
-                if tail_op != "scf.yield":
-                    raise self._err(
-                        f"scf.if block {blk.label!r} must terminate with 'scf.yield', got {tail_op!r}",
-                        code=ErrorCode.LTC_CFG_MALFORMED,
-                        invariant="CFG",
-                        expected="scf.yield",
-                        actual=tail_op,
-                    )
-
-    def _parse_scf_if(self, lhs_names: list[str]) -> MlirOp:
-        cond = self._expect(TokenKind.PCT_IDENT).value
-        res_types: tuple[LtcType, ...] = ()
-        if self._cur().kind == TokenKind.ARROW:
-            self._advance()
-            res_types = self._parse_type_list_or_single()
-
-        then_region = self._parse_region()
-        regions: list[MlirRegion] = [then_region]
-        if self._cur().kind == TokenKind.IDENT and self._cur().value == "else":
-            self._advance()
-            regions.append(self._parse_region())
-
-        self._validate_scf_if_regions(regions)
-
-        attrs: dict[str, AttrValue] = {}
-        if self._cur().kind == TokenKind.LBRACE:
-            attrs = self._parse_attr_dict()
-
-        results = self._pair_results(lhs_names, res_types, "scf.if")
-        return MlirOp(
-            op_name="scf.if",
-            results=results,
-            operands=(cond,),
-            attrs=_sort_attrs(attrs),
-            regions=tuple(regions),
-        )
-
     def _parse_cond_clifford(self, lhs_names: list[str]) -> MlirOp:
         gate = self._expect(TokenKind.STRING).value
         q_op = self._expect(TokenKind.PCT_IDENT).value
@@ -820,7 +750,7 @@ class _MlirParser:
             attrs=_sort_attrs(attrs),
         )
 
-    def _parse_custom_op(self, op_name: str, lhs_names: list[str]) -> MlirOp:
+    def _parse_allowlisted_op(self, op_name: str, lhs_names: list[str]) -> MlirOp:
         operands: list[str] = []
         while self._cur().kind == TokenKind.PCT_IDENT:
             operands.append(self._advance().value)

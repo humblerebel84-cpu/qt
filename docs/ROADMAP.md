@@ -45,7 +45,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 **Goal:** Emit valid QIR LLVM IR from verified `ltc` MLIR and prove end-to-end cross-layer verification (`src/qt_ltc/qir/`).
 
 **Deliverables:**
-- `llvmlite` 0.50.0 emitter producing `!qir.ltc.version`, `!qir.ltc.profile`, 12-slot `!qir.ltc.admitted`, `!qir.ltc.policy`, `!qir.ltc.stall` (verifying `null` handling for `gamma_stall`), `!qir.ltc.envelope`, `!qir.ltc.classes`, per-instruction `!ltc.branch`, `!ltc.cyc`, `!ltc.suffix`, `!ltc.comp` metadata, and CFG lowering (`cf.br`, `cf.cond_br` with block-arg `phi`s, and `cf.switch`); structured `scf.if` / `scf.yield` require CFG lowering prior to QIR emission.
+- `llvmlite` 0.50.0 emitter producing `!qir.ltc.version`, `!qir.ltc.profile`, 12-slot `!qir.ltc.admitted`, `!qir.ltc.policy`, `!qir.ltc.stall` (verifying `null` handling for `gamma_stall`), `!qir.ltc.envelope`, `!qir.ltc.classes`, per-instruction `!ltc.branch`, `!ltc.cyc`, `!ltc.suffix`, `!ltc.comp` metadata, and CFG lowering (`cf.br`, `cf.cond_br` with block-arg `phi`s, and `cf.switch`); only the closed regionless MLIR op allowlist is accepted, and structured `scf.*` / arbitrary custom or region-carrying ops are rejected with `QIR_UNLOWERABLE_OP` (lower structured control flow with `--convert-scf-to-cf` before `qt-ltc verify`).
 - Bitcode-to-text normalizer wrapping `llvmlite.binding.parse_bitcode()` and `parse_assembly().verify()`.
 - Acyclic 5-step witness assembly and stamping pipeline (generating both `verified_ir_hash` and `verified_qir_hash`, computing `witness_hash`, and stamping both artifacts).
 
@@ -80,7 +80,6 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - Pass 1 (`ltc-envelope-synth`), Pass 2 (`ltc-qsink-schedule` hard-capped by `D_buf_cyc` and `barrier_set`), and Pass 3 (`ltc-hazard-verify` backward `eps_suffix` pass with explicit `k_resid = 0` handling).
 - Non-monotonic `(d, pool)` sweep supporting `min_eps_wc`, `min_t_prog`, and `min_t_prog_x_eps_wc`.
 - Stall-model evaluators for `prefill` (`last_merge_cyc + last_merge_seam_d <= T_expire_cyc`) and `timeout` (`K * W_max_cyc * r_cyc_wc <= eps_slack` + `gamma_timeout` estimator), plus explicit structured rejection for unregistered `correlated_queue_plugin`.
-- Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation.
 - CLI command: `qt-ltc admit --circuit <dag_or_stim> --catalog <catalog.json> --budget <budget.json> --policy <policy.json> --stall <stall.json> --out-dir <dir>`.
 
 **Exit Criteria:**
@@ -104,6 +103,12 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 **Exit Criteria:**
 - Property tests verify across 10,000+ simulated events: zero Tier-1 discards after `MERGE_COMMITTED`, zero double-debited idle ticks, zero AWG commits mid-window, zero premature window truncations during `D_buf` shrink, and zero mid-merge starvation when full-batch guard holds.
 - Replay harness completes cleanly over a sample slice of public Zenodo syndrome data and outputs a structured Tier-1/2/3/4 incident and budget audit log.
+
+---
+
+## Deferred to v1.1 / v2.0 (With `qSink`)
+
+- Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation (coupled with `qSink` multi-block code sinking).
 
 ---
 

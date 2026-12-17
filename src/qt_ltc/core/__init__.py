@@ -1,6 +1,16 @@
 from __future__ import annotations
 
-from qt_ltc.core.constants import ALLOWED_CLIFFORD_GATES, ALLOWED_LTC_CALLEES
+from qt_ltc.core.constants import (
+    ALLOWED_CFG_TERMINATORS,
+    ALLOWED_CLIFFORD_GATES,
+    ALLOWED_LTC_CALLEES,
+    ALLOWED_LTC_OPS,
+    ALLOWED_MLIR_OPS,
+    CFG_BRANCH_OPS,
+    LTC_TYPE_TO_LLVM_KIND,
+    is_valid_ltc_type,
+    llvm_type_kind,
+)
 from qt_ltc.core.errors import Diagnostic, ErrorCode, LtcError, VerificationResult
 from qt_ltc.core.hexfloat import format_f64_hex, parse_f64_literal
 from qt_ltc.core.jcs_hash import (
@@ -42,8 +52,13 @@ from qt_ltc.core.model import (
 from qt_ltc.core.ssa_checks import validate_function_ssa_and_dominance
 
 __all__ = [
+    "ALLOWED_CFG_TERMINATORS",
     "ALLOWED_CLIFFORD_GATES",
     "ALLOWED_LTC_CALLEES",
+    "ALLOWED_LTC_OPS",
+    "ALLOWED_MLIR_OPS",
+    "CFG_BRANCH_OPS",
+    "LTC_TYPE_TO_LLVM_KIND",
     "MAX_SAFE_INT",
     "MIN_SAFE_INT",
     "AdmittedContract",
@@ -79,6 +94,8 @@ __all__ = [
     "compute_verified_ir_hash",
     "compute_witness_hash",
     "format_f64_hex",
+    "is_valid_ltc_type",
+    "llvm_type_kind",
     "parse_f64_literal",
     "parse_mlir",
     "sha256_bytes",

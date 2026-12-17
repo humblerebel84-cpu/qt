@@ -9,6 +9,7 @@ from typing import Any, cast
 import pytest
 
 from qt_ltc.core import (
+    LTC_TYPE_TO_LLVM_KIND,
     MAX_SAFE_INT,
     MIN_SAFE_INT,
     ErrorCode,
@@ -16,6 +17,8 @@ from qt_ltc.core import (
     canonicalize_jcs,
     compute_witness_hash,
     format_f64_hex,
+    is_valid_ltc_type,
+    llvm_type_kind,
     parse_f64_literal,
     sha256_bytes,
     sha256_jcs,
@@ -142,3 +145,48 @@ def test_compute_witness_hash_omits_witness_hash_key() -> None:
 
     no_stamp = {k: v for k, v in raw_witness.items() if k != "witness_hash"}
     assert compute_witness_hash(no_stamp) == digest_1
+
+
+def test_ltc_type_to_llvm_kind_mapping_is_single_sourced() -> None:
+    from qt_ltc.core.model import FactorySlotType, LqubitType, SeamBatchType
+
+    assert {
+        LqubitType: "ptr",
+        FactorySlotType: "ptr",
+        SeamBatchType: "ptr",
+        "i1": "i1",
+        "i32": "i32",
+        "i64": "i64",
+        "f64": "f64",
+    } == LTC_TYPE_TO_LLVM_KIND
+    assert llvm_type_kind(LqubitType(family="rotated_surface", d=9, orient="xz")) == "ptr"
+    assert llvm_type_kind(FactorySlotType(kind="magic_t", phase="isolated")) == "ptr"
+    assert llvm_type_kind(SeamBatchType(d_s=9, mode="full_batch", batch_size=153)) == "ptr"
+    assert llvm_type_kind("i1") == "i1"
+    assert llvm_type_kind("i32") == "i32"
+    assert llvm_type_kind("i64") == "i64"
+    assert llvm_type_kind("f64") == "f64"
+    assert is_valid_ltc_type(LqubitType(family="rotated_surface", d=9, orient="xz"))
+    assert is_valid_ltc_type(LqubitType(family="q412", d=2, orient="iso"))
+    assert is_valid_ltc_type(FactorySlotType(kind="magic_t", phase="isolated"))
+    assert is_valid_ltc_type(SeamBatchType(d_s=9, mode="full_batch", batch_size=153))
+    for valid_scalar in ("i1", "i32", "i64", "f64"):
+        assert is_valid_ltc_type(valid_scalar)
+    assert not is_valid_ltc_type("i8")
+    assert not is_valid_ltc_type(cast(Any, 3))
+
+    invalid_types: list[Any] = [
+        cast(Any, "i8"),
+        LqubitType(family=cast(Any, "bogus"), d=-7, orient=cast(Any, "zz")),
+        LqubitType(family="rotated_surface", d=0, orient="xz"),
+        LqubitType(family="rotated_surface", d=True, orient="xz"),
+        FactorySlotType(kind=cast(Any, "bogus"), phase=cast(Any, "bogus")),
+        SeamBatchType(d_s=-1, mode=cast(Any, "bogus"), batch_size=0),
+    ]
+    for invalid_ty in invalid_types:
+        assert not is_valid_ltc_type(invalid_ty)
+        with pytest.raises(LtcError) as exc_info:
+            llvm_type_kind(invalid_ty)
+        assert exc_info.value.diagnostic.code == ErrorCode.LTC_OP_TYPE_MISMATCH
+        assert exc_info.value.diagnostic.invariant == "TYPING"
+        assert "Unsupported or malformed LTC type" in exc_info.value.diagnostic.message
