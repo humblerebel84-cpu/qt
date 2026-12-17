@@ -1,0 +1,26 @@
+{
+  "profile_hash": "sha256:9f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e1",
+  "machine": "sc_grid_2d",
+  "d": 9,
+  "ctrl_fw": "qblox-2.4.1",
+  "dec_fw": "deltaflow2-3.1.0",
+  "p_phys": 0.001,
+  "tau_se_ns": 1000,
+  "t_io_ns": 1220,
+  "t_dec0_ns": 4100,
+  "D_hw_max_cyc": 32,
+  "lambda_fault_per_cyc": 3.3e-10,
+  "n_detect_cyc": 4,
+  "t_solve_wc_ns": 3500,
+  "barrier_set": [
+    "live_cond_meas",
+    "non_clifford",
+    "reset"
+  ],
+  "t_dec_table": [
+    [3, 6, 1672],
+    [5, 10, 2602],
+    [7, 14, 4652],
+    [9, 18, 6566]
+  ]
+}

@@ -1,0 +1,115 @@
+# Roadmap (`qt-ltc` v1.0)
+
+Work strictly in milestone order. A milestone is **DONE** only when every listed exit criterion passes via automated tests on Windows.
+
+---
+
+## Milestone 0 — Specification, Schemas, and Golden Fixtures
+**Goal:** Lock all machine-readable contracts and hand-verified test vectors before writing application logic.
+
+**Deliverables:**
+- `docs/SPEC_LTC_V1.md` (consolidated normative `ltc` v1.0 spec).
+- `docs/ARCHITECTURE.md` (module boundaries, AST/IR dataclasses, error codes).
+- `tests/GOLDEN_VECTORS.md` (all verified arithmetic tables and negative mutation matrix).
+- `schemas/profile_fingerprint.schema.json`, `schemas/witness_bundle.schema.json`, `schemas/qir_projection.schema.json`.
+- `pyproject.toml` configured for Python 3.12/3.13, `ruff`, `mypy --strict`, `pytest`, and pinned dependencies (`stim==1.16.0`, `pymatching==2.4.0`, `llvmlite==0.50.0`, `jcs==0.3.0`, `jsonschema`).
+- Golden fixture files in `tests/fixtures/valid/` (the 5-op `distributed_t_gadget_tail` `.mlir`, `.ll`, and `.witness.json` with `D_buf_cyc = 14`, `spec_cap_cyc = 9`, `batch_size = 153`, suffix chain `7.529e-5 -> 7.218e-5 -> 6.684e-5 -> 1.513e-5 -> 1.71e-6`, `eps_wc = 6.40e-3`, `eps_slack = 3.60e-3`) plus at least one invalid fixture per invariant `V1`–`V10c` in `tests/fixtures/invalid/`.
+
+**Exit Criteria:**
+- `pip install -e ".[dev]"` succeeds cleanly in a fresh Windows `.venv`.
+- All valid JSON fixtures validate against `schemas/*.schema.json`.
+- Every arithmetic number in `tests/fixtures/valid/` matches `tests/GOLDEN_VECTORS.md` exactly.
+
+---
+
+## Milestone 1 — Canonicalizers and `V1`–`V10c` Verifier Core
+**Goal:** Implement the pure, dependency-free deterministic core (`src/qt_ltc/core/` and `src/qt_ltc/verifier/`).
+
+**Deliverables:**
+- Recursive-descent parser and AST for the `ltc` v1.0 MLIR subset.
+- `mlir_generic_canonical_ssa_v1` canonical printer (inline aliases, stripped locations/root `sym_name`, `(sym_name, op_name)` top-level sort, fixed-successor RPO + region-index numbering, IEEE-754 lowercase hex floats, blank `witness_hash = ""`).
+- Recursive-descent LLVM IR text parser and default-deny `qir_ltc_projection_jcs_v1` extractor (enforcing ADR-004 allowlists for types, constants, opcodes, globals, `addrspace(0)`, call/param strip allowlist, `nsw`/`nuw` strip, strict rejection of fast-math, `frem`, `undef`/`poison`, and unlisted attributes).
+- RFC 8785 JCS + SHA-256 helper (`jcs==0.3.0`).
+- Verifier engine implementing `V1` through `V10c` (including 12-slot `!qir.ltc.admitted` parity and float tolerance `<= 1e-15`).
+- CLI command: `qt-ltc verify --ir <file> --witness <file> [--qir <file>]`.
+
+**Exit Criteria:**
+- All valid golden fixtures return `PASS` with exit code `0`.
+- Every mutated negative fixture (covering `V1`–`V10c`, off-by-one `D_buf_cyc = 13`, witness drift, `-ffast-math`, `frem`, `undef`, `byval`, `musttail`, `addrspace(1)`, `getelementptr`, indirect `call`, `volatile load`) returns `FAIL` with the exact expected diagnostic code.
+- Re-running canonicalization after permuting MLIR dictionary keys, source locations, SSA names, or LLVM metadata slot IDs yields byte-identical `verified_ir_hash` and `verified_qir_hash`.
+- `ruff`, `mypy --strict`, and `pytest -q` pass with zero imports from `stim`, `pymatching`, or `llvmlite` inside `core/` or `verifier/`.
+
+---
+
+## Milestone 2 — `llvmlite` QIR Lowering & Dual-Hash Round-Trip Proof
+**Goal:** Emit valid QIR LLVM IR from verified `ltc` MLIR and prove end-to-end cross-layer verification (`src/qt_ltc/qir/`).
+
+**Deliverables:**
+- `llvmlite` 0.50.0 emitter producing `!qir.ltc.version`, `!qir.ltc.profile`, 12-slot `!qir.ltc.admitted`, `!qir.ltc.policy`, `!qir.ltc.stall` (verifying `null` handling for `gamma_stall`), `!qir.ltc.envelope`, `!qir.ltc.classes`, per-instruction `!ltc.branch`, `!ltc.cyc`, `!ltc.suffix`, `!ltc.comp` metadata, and CFG lowering (`cf.br`, `cf.cond_br` with block-arg `phi`s, and `cf.switch`); structured `scf.if` / `scf.yield` require CFG lowering prior to QIR emission.
+- Bitcode-to-text normalizer wrapping `llvmlite.binding.parse_bitcode()` and `parse_assembly().verify()`.
+- Acyclic 5-step witness assembly and stamping pipeline (generating both `verified_ir_hash` and `verified_qir_hash`, computing `witness_hash`, and stamping both artifacts).
+
+**Exit Criteria:**
+- Emitted QIR for the 5-op golden fixture passes `llvmlite.binding.parse_assembly().verify()` with zero LLVM verification errors.
+- Round-tripping the emitted QIR through `.bc` -> text -> `qir_ltc_projection_jcs_v1` produces the identical `verified_qir_hash` and passes `qt-ltc verify` (`V1`–`V10c`, `artifact_scope = "mlir_and_qir"`).
+- Lowering an already-stamped MLIR module vs. an unstamped MLIR module yields identical `verified_qir_hash`.
+
+---
+
+## Milestone 3 — Stim Circuit-Level Dropout Rewriter & Template LUT Generator
+**Goal:** Generate physics-grounded `template_lut` tables from real rotated surface-code circuits on Windows (`src/qt_ltc/physics/`).
+
+**Deliverables:**
+- Rotated surface-code Stim circuit builder with configurable SI1000 circuit-level noise (including idle depolarization).
+- Circuit-level single-dropout rewriter supporting bulk data, bulk ancilla, edge, and coupler dropouts via merged super-stabilizer schedules (no raw DEM edge deletion).
+- Canonical template enumerator (`clean`, `bulk`, `edge`, `corner` classes) calling `circuit.detector_error_model(decompose_errors=True)`, computing exact `d_eff` via graphlike shortest logical error search, sampling syndrome weights `w` to compute `w_cut(alpha_cut)`, and decoding with `pymatching==2.4.0` to compute `p_cyc` and `d_eps_drop`.
+- CLI command: `qt-ltc synth-lut --profile <profile.json> --envelope <envelope.json> --out <lut.json>`.
+
+**Exit Criteria:**
+- Generated DEMs for all clean and single-dropout templates at `d in {3, 5, 7, 9}` load cleanly into `pymatching.Matching.from_detector_error_model()` with zero undecomposed-hyperedge errors.
+- Single bulk data-qubit dropout at `d = 9` yields `d_eff = 8` (or strictly less than `9` with verified super-stabilizer weight) and `p_cyc(dropout) > p_cyc(clean)`.
+- Leave-one-distance-out timing check against SKYTALE `d in {3, 5, 7, 9}` passes and confirms linear extrapolation from `d = 3 -> 5` underpredicts `d = 9`.
+- Emitted `template_lut` passes `V2` and `V3` checks.
+
+---
+
+## Milestone 4 — Three-Pass Admission Gate & End-to-End Thin Vertical Slice
+**Goal:** Connect all passes into a single auditable admission pipeline (`src/qt_ltc/admission/` and `src/qt_ltc/cli/`).
+
+**Deliverables:**
+- Pass 1 (`ltc-envelope-synth`), Pass 2 (`ltc-qsink-schedule` hard-capped by `D_buf_cyc` and `barrier_set`), and Pass 3 (`ltc-hazard-verify` backward `eps_suffix` pass with explicit `k_resid = 0` handling).
+- Non-monotonic `(d, pool)` sweep supporting `min_eps_wc`, `min_t_prog`, and `min_t_prog_x_eps_wc`.
+- Stall-model evaluators for `prefill` (`last_merge_cyc + last_merge_seam_d <= T_expire_cyc`) and `timeout` (`K * W_max_cyc * r_cyc_wc <= eps_slack` + `gamma_timeout` estimator), plus explicit structured rejection for unregistered `correlated_queue_plugin`.
+- Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation.
+- CLI command: `qt-ltc admit --circuit <dag_or_stim> --catalog <catalog.json> --budget <budget.json> --policy <policy.json> --stall <stall.json> --out-dir <dir>`.
+
+**Exit Criteria:**
+- End-to-end CLI run on a multi-candidate sweep (`d in {7, 9, 11, 13}`) reproduces the non-monotonic interior optimum (rejecting low `d` on hazard, high `d` on `D_buf_cyc > D_hw_max_cyc`, and undersized pool on `gamma_timeout`), emits stamped `.mlir`, `.ll`, and `.witness.json`, and self-verifies `PASS` under `qt-ltc verify`.
+- Mutating the schedule after Pass 3 clears `ltc.schedule_verified` and causes `V6` to reject until re-verified.
+
+---
+
+## Milestone 5 — Discrete-Event Supervisor Simulator & Real Noise Replay
+**Goal:** Validate runtime enforcement semantics against Stim trajectories and real superconducting syndrome datasets (`src/qt_ltc/sim/`).
+
+**Deliverables:**
+- Discrete-event simulator implementing:
+  - 4-tier causally gated escalation (`ISOLATED -> MERGE_COMMITTED -> ENTANGLED`).
+  - Two-reservoir stall accounting (comm-buffer TTL `T_expire` with depolarizing `direct -> distill -> discard` aging vs. suffix-reserved compute headroom `eps_remaining - eps_suffix[v]`).
+  - Full seam-batch commit guard (`min(T_expire(s) - age(s)) >= seam_d`, `B(d_s) = d_s * (2*d_s - 1)`) and asynchronous background distillation worker.
+  - Physical-cycle epoch write fence (`<= D_buf_cyc` cycles, AWG commit aligned to logical-round boundary) and monotonic `D_buf` tightening on faster profile hashes.
+  - Cumulative defect map check (`delta_next in D`) with `REROUTING` state and `relocate_clean` vs. `deform_in_place` reset semantics.
+- Replay adapter ingesting public Google Quantum AI Willow/Sycamore Zenodo syndrome logs alongside parameterized heavy-tail latency curves `S(t | delta, w)`.
+
+**Exit Criteria:**
+- Property tests verify across 10,000+ simulated events: zero Tier-1 discards after `MERGE_COMMITTED`, zero double-debited idle ticks, zero AWG commits mid-window, zero premature window truncations during `D_buf` shrink, and zero mid-merge starvation when full-batch guard holds.
+- Replay harness completes cleanly over a sample slice of public Zenodo syndrome data and outputs a structured Tier-1/2/3/4 incident and budget audit log.
+
+---
+
+## Explicitly Out of Scope for v1.0 (Deferred to v1.1 / v2.0)
+
+- Analytical correlated aging-pool queueing bound (G1 + G4) — isolated behind `mode = "correlated_queue_plugin"`.
+- Native C++ out-of-tree MLIR dialect build (WSL2/Linux) and Rust core rewrite.
+- Ingestion adapters for Qiskit, Cirq, OpenQASM 3, and commercial QECi wire framing.
+- On-prem Slurm HRES / QRMI SPANK pre-flight admission plugin.

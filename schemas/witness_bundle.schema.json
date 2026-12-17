@@ -1,0 +1,526 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qt-ltc.local/schemas/v1.0/witness_bundle.schema.json",
+  "title": "LTC v1.0 Auditable Admission Witness Bundle",
+  "description": "Schema for stamped RFC 8785 JCS witness bundles emitted by qt-ltc admit and verified under V10a/b/c.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ltc_version",
+    "verdict",
+    "artifact_scope",
+    "hash_spec",
+    "witness_hash",
+    "verified_ir_hash",
+    "verified_qir_hash",
+    "inputs",
+    "passes",
+    "selected",
+    "candidates_trace",
+    "selection_rule",
+    "selected_objective_value"
+  ],
+  "properties": {
+    "ltc_version": {
+      "const": "1.0"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["ADMIT", "REJECT"]
+    },
+    "artifact_scope": {
+      "type": "string",
+      "enum": ["mlir_only", "mlir_and_qir"]
+    },
+    "hash_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "witness_canonicalization",
+        "ir_canonicalization",
+        "qir_canonicalization",
+        "blank_witness_hash_literal"
+      ],
+      "properties": {
+        "algorithm": { "const": "sha256" },
+        "witness_canonicalization": { "const": "rfc8785_jcs_omit_witness_hash" },
+        "ir_canonicalization": { "const": "mlir_generic_canonical_ssa_v1" },
+        "qir_canonicalization": { "const": "qir_ltc_projection_jcs_v1" },
+        "blank_witness_hash_literal": { "const": "" }
+      }
+    },
+    "witness_hash": {
+      "$ref": "#/$defs/sha256Digest"
+    },
+    "verified_ir_hash": {
+      "anyOf": [
+        { "$ref": "#/$defs/sha256Digest" },
+        { "type": "null" }
+      ]
+    },
+    "verified_qir_hash": {
+      "anyOf": [
+        { "$ref": "#/$defs/sha256Digest" },
+        { "type": "null" }
+      ]
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_hash",
+        "profile_catalog_hash",
+        "envelope",
+        "budget",
+        "policy",
+        "stall_model"
+      ],
+      "properties": {
+        "profile_hash": {
+          "anyOf": [
+            { "$ref": "#/$defs/sha256Digest" },
+            { "type": "null" }
+          ]
+        },
+        "profile_catalog_hash": {
+          "$ref": "#/$defs/sha256Digest"
+        },
+        "envelope": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "k_max",
+            "k_resid",
+            "c_max",
+            "classes",
+            "reroute_mode",
+            "template_scope"
+          ],
+          "properties": {
+            "k_max": { "$ref": "#/$defs/safeNonNegInt" },
+            "k_resid": { "$ref": "#/$defs/safeNonNegInt" },
+            "c_max": { "$ref": "#/$defs/safePosInt" },
+            "classes": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": ["ancilla", "coupler", "data"]
+              }
+            },
+            "reroute_mode": {
+              "type": "string",
+              "enum": ["relocate_clean", "deform_in_place"]
+            },
+            "template_scope": {
+              "const": "bulk_edge_corner"
+            }
+          }
+        },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eps_max",
+            "alpha_cut",
+            "beta_fault",
+            "sweep_objective",
+            "sweep_candidates"
+          ],
+          "properties": {
+            "eps_max": { "type": "number", "exclusiveMinimum": 0.0 },
+            "alpha_cut": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+            "beta_fault": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+            "sweep_objective": {
+              "type": "string",
+              "enum": ["min_eps_wc", "min_t_prog", "min_t_prog_x_eps_wc"]
+            },
+            "sweep_candidates": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "prefixItems": [
+                  { "type": "integer", "minimum": 3, "maximum": 9007199254740991 },
+                  { "$ref": "#/$defs/safeNonNegInt" }
+                ],
+                "items": false
+              }
+            }
+          }
+        },
+        "policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "hash",
+            "select",
+            "batch_commit",
+            "distill_trigger",
+            "watermark_pairs",
+            "f0_nominal",
+            "f_cross",
+            "f_discard",
+            "tau_coh_us",
+            "decay_model",
+            "link_rate_hz"
+          ],
+          "properties": {
+            "hash": { "$ref": "#/$defs/sha256Digest" },
+            "select": { "type": "string", "enum": ["oldest_direct", "freshest_direct"] },
+            "batch_commit": { "type": "string", "enum": ["full_seam_batch", "refill_seam_batch"] },
+            "distill_trigger": { "const": "async_below_watermark" },
+            "watermark_pairs": { "$ref": "#/$defs/safeNonNegInt" },
+            "f0_nominal": { "type": "number", "exclusiveMinimum": 0.25, "maximum": 1.0 },
+            "f_cross": { "type": "number", "exclusiveMinimum": 0.25, "maximum": 1.0 },
+            "f_discard": { "type": "number", "exclusiveMinimum": 0.25, "maximum": 1.0 },
+            "tau_coh_us": { "type": "number", "exclusiveMinimum": 0.0 },
+            "decay_model": { "const": "depolarizing_0.25" },
+            "link_rate_hz": { "type": "number", "exclusiveMinimum": 0.0 }
+          }
+        },
+        "stall_model": {
+          "$ref": "#/$defs/stallModelInput"
+        }
+      }
+    },
+    "passes": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "dag_hash", "lut_hash", "lut_entry_count"],
+            "properties": {
+              "name": { "const": "ltc-envelope-synth" },
+              "dag_hash": { "$ref": "#/$defs/sha256Digest" },
+              "lut_hash": { "$ref": "#/$defs/sha256Digest" },
+              "lut_entry_count": { "$ref": "#/$defs/safePosInt" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "dag_hash"],
+            "properties": {
+              "name": { "const": "ltc-qsink-schedule" },
+              "dag_hash": { "$ref": "#/$defs/sha256Digest" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "dag_hash", "program_eps_suffix_entry"],
+            "properties": {
+              "name": { "const": "ltc-hazard-verify" },
+              "dag_hash": { "$ref": "#/$defs/sha256Digest" },
+              "program_eps_suffix_entry": { "type": "number", "minimum": 0.0 },
+              "tail_excerpt_eps_suffix": { "type": "number", "minimum": 0.0 }
+            }
+          }
+        ]
+      }
+    },
+    "selected": {
+      "anyOf": [
+        { "$ref": "#/$defs/selectedRecord" },
+        { "type": "null" }
+      ]
+    },
+    "candidates_trace": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/candidateTrace"
+      }
+    },
+    "selection_rule": {
+      "type": "string",
+      "minLength": 1
+    },
+    "selected_objective_value": {
+      "anyOf": [
+        { "type": "number", "minimum": 0.0 },
+        { "type": "null" }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "verdict": { "const": "ADMIT" } }
+      },
+      "then": {
+        "properties": {
+          "verified_ir_hash": { "$ref": "#/$defs/sha256Digest" },
+          "selected": { "$ref": "#/$defs/selectedRecord" },
+          "selected_objective_value": { "type": "number", "minimum": 0.0 },
+          "inputs": {
+            "properties": {
+              "profile_hash": { "$ref": "#/$defs/sha256Digest" }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "verified_ir_hash": { "type": "null" },
+          "verified_qir_hash": { "type": "null" },
+          "selected": { "type": "null" },
+          "selected_objective_value": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "verdict": { "const": "ADMIT" },
+          "artifact_scope": { "const": "mlir_and_qir" }
+        }
+      },
+      "then": {
+        "properties": {
+          "verified_qir_hash": { "$ref": "#/$defs/sha256Digest" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "artifact_scope": { "const": "mlir_only" } }
+      },
+      "then": {
+        "properties": {
+          "verified_qir_hash": { "type": "null" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "safeNonNegInt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "safePosInt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "stallModelInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "W_max_cyc",
+        "gamma_timeout",
+        "gamma_stall",
+        "plugin_id",
+        "contention_group"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["prefill", "timeout", "correlated_queue_plugin"]
+        },
+        "W_max_cyc": {
+          "anyOf": [
+            { "$ref": "#/$defs/safeNonNegInt" },
+            { "type": "null" }
+          ]
+        },
+        "gamma_timeout": {
+          "anyOf": [
+            { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+            { "type": "null" }
+          ]
+        },
+        "gamma_stall": {
+          "anyOf": [
+            { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+            { "type": "null" }
+          ]
+        },
+        "plugin_id": { "type": "string", "minLength": 1 },
+        "contention_group": { "type": "string", "minLength": 1 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "mode": { "const": "timeout" } } },
+          "then": {
+            "properties": {
+              "W_max_cyc": { "$ref": "#/$defs/safeNonNegInt" },
+              "gamma_timeout": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+              "gamma_stall": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "mode": { "const": "prefill" } } },
+          "then": {
+            "properties": {
+              "gamma_timeout": { "type": "null" },
+              "gamma_stall": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "mode": { "const": "correlated_queue_plugin" } } },
+          "then": {
+            "properties": {
+              "gamma_stall": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 }
+            }
+          }
+        }
+      ]
+    },
+    "selectedRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "admitted_d",
+        "admitted_pool",
+        "profile_hash",
+        "D_buf_cyc",
+        "H_max_cyc",
+        "spec_cap_cyc",
+        "T_prog_cyc",
+        "M_max",
+        "arithmetic",
+        "template_lut_sym",
+        "stall_verdict"
+      ],
+      "properties": {
+        "admitted_d": { "type": "integer", "minimum": 3, "maximum": 9007199254740991 },
+        "admitted_pool": { "$ref": "#/$defs/safeNonNegInt" },
+        "profile_hash": { "$ref": "#/$defs/sha256Digest" },
+        "D_buf_cyc": { "$ref": "#/$defs/safePosInt" },
+        "H_max_cyc": { "$ref": "#/$defs/safeNonNegInt" },
+        "spec_cap_cyc": { "$ref": "#/$defs/safeNonNegInt" },
+        "T_prog_cyc": { "$ref": "#/$defs/safePosInt" },
+        "M_max": { "$ref": "#/$defs/safeNonNegInt" },
+        "arithmetic": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eps_max",
+            "program_eps_suffix_entry",
+            "eps_fault_events",
+            "eps_tail_overflow",
+            "eps_wc",
+            "eps_slack"
+          ],
+          "properties": {
+            "eps_max": { "type": "number", "exclusiveMinimum": 0.0 },
+            "program_eps_suffix_entry": { "type": "number", "minimum": 0.0 },
+            "eps_fault_events": { "type": "number", "minimum": 0.0 },
+            "eps_tail_overflow": { "type": "number", "minimum": 0.0 },
+            "eps_wc": { "type": "number", "minimum": 0.0 },
+            "eps_slack": { "type": "number", "minimum": 0.0 }
+          }
+        },
+        "template_lut_sym": { "type": "string", "minLength": 1 },
+        "resid_tmpl_id": { "$ref": "#/$defs/safeNonNegInt" },
+        "template_lut_hash": {
+          "description": "Non-normative informational digest; not bound by a V-invariant.",
+          "$ref": "#/$defs/sha256Digest"
+        },
+        "stall_verdict": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "K_merges",
+                "required_pool",
+                "t_expire_cyc",
+                "last_merge_end_cyc",
+                "passed"
+              ],
+              "properties": {
+                "mode": { "const": "prefill" },
+                "K_merges": { "$ref": "#/$defs/safeNonNegInt" },
+                "required_pool": { "$ref": "#/$defs/safeNonNegInt" },
+                "t_expire_cyc": { "$ref": "#/$defs/safeNonNegInt" },
+                "last_merge_end_cyc": { "$ref": "#/$defs/safeNonNegInt" },
+                "passed": { "type": "boolean" }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "K_merges",
+                "W_max_cyc",
+                "r_cyc_resid_wc",
+                "wait_hazard_det",
+                "eps_slack",
+                "pr_any_timeout",
+                "gamma_timeout",
+                "passed"
+              ],
+              "properties": {
+                "mode": { "const": "timeout" },
+                "K_merges": { "$ref": "#/$defs/safeNonNegInt" },
+                "W_max_cyc": { "$ref": "#/$defs/safeNonNegInt" },
+                "r_cyc_resid_wc": { "type": "number", "exclusiveMinimum": 0.0 },
+                "wait_hazard_det": { "type": "number", "minimum": 0.0 },
+                "eps_slack": { "type": "number", "minimum": 0.0 },
+                "pr_any_timeout": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "gamma_timeout": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+                "passed": { "type": "boolean" }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "plugin_id",
+                "tail_prob_upper",
+                "gamma_stall",
+                "soundness_certified",
+                "passed"
+              ],
+              "properties": {
+                "mode": { "const": "correlated_queue_plugin" },
+                "plugin_id": { "type": "string", "minLength": 1 },
+                "tail_prob_upper": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "gamma_stall": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+                "soundness_certified": { "type": "boolean" },
+                "passed": { "type": "boolean" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "candidateTrace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["d", "pool", "stage", "status"],
+      "properties": {
+        "d": { "type": "integer", "minimum": 3, "maximum": 9007199254740991 },
+        "pool": { "$ref": "#/$defs/safeNonNegInt" },
+        "stage": { "type": "string", "enum": ["envelope", "hazard", "stall"] },
+        "status": { "type": "string", "enum": ["REJECT", "ADMIT_CANDIDATE"] },
+        "D_buf_cyc": { "$ref": "#/$defs/safePosInt" },
+        "eps_wc": { "type": "number", "minimum": 0.0 },
+        "eps_slack": { "type": "number" },
+        "wait_hazard_det": { "type": "number", "minimum": 0.0 },
+        "pr_any_timeout": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

@@ -1,0 +1,33 @@
+# Virtual environments & local env
+.venv/
+.env
+.env.*
+
+# Python caches & build outputs
+**/__pycache__/
+**/*.py[cod]
+build/
+dist/
+*.egg
+*.egg-info/
+pip-wheel-metadata/
+
+# Tool & test caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.tmp_test_*/
+
+# IDE & OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

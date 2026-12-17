@@ -1,0 +1,214 @@
+{
+  "ltc_version": "1.0",
+  "verdict": "ADMIT",
+  "artifact_scope": "mlir_and_qir",
+  "hash_spec": {
+    "algorithm": "sha256",
+    "witness_canonicalization": "rfc8785_jcs_omit_witness_hash",
+    "ir_canonicalization": "mlir_generic_canonical_ssa_v1",
+    "qir_canonicalization": "qir_ltc_projection_jcs_v1",
+    "blank_witness_hash_literal": ""
+  },
+  "verified_ir_hash": "sha256:d7a120bd3d151d6d58b4732b08603f600380b35125f3c9f91b0b61dcc316e9f1",
+  "verified_qir_hash": "sha256:ecce25ea59ec781f3e1a1a11d34147ac0b73ef35fad0b009495de40119970a3e",
+  "inputs": {
+    "profile_hash": "sha256:9f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e1",
+    "profile_catalog_hash": "sha256:3c72b1043c72b1043c72b1043c72b1043c72b1043c72b1043c72b1043c72b104",
+    "envelope": {
+      "k_max": 3,
+      "k_resid": 1,
+      "c_max": 2,
+      "classes": [
+        "ancilla",
+        "coupler",
+        "data"
+      ],
+      "reroute_mode": "relocate_clean",
+      "template_scope": "bulk_edge_corner"
+    },
+    "budget": {
+      "eps_max": 0.01,
+      "alpha_cut": 1e-05,
+      "beta_fault": 0.0001,
+      "sweep_objective": "min_eps_wc",
+      "sweep_candidates": [
+        [
+          7,
+          150
+        ],
+        [
+          7,
+          300
+        ],
+        [
+          9,
+          200
+        ],
+        [
+          9,
+          400
+        ],
+        [
+          11,
+          300
+        ],
+        [
+          11,
+          600
+        ],
+        [
+          13,
+          400
+        ],
+        [
+          13,
+          800
+        ]
+      ]
+    },
+    "policy": {
+      "hash": "sha256:7c30e9127c30e9127c30e9127c30e9127c30e9127c30e9127c30e9127c30e912",
+      "select": "oldest_direct",
+      "batch_commit": "full_seam_batch",
+      "distill_trigger": "async_below_watermark",
+      "watermark_pairs": 200,
+      "f0_nominal": 0.94,
+      "f_cross": 0.962,
+      "f_discard": 0.85,
+      "tau_coh_us": 25000.0,
+      "decay_model": "depolarizing_0.25",
+      "link_rate_hz": 250.0
+    },
+    "stall_model": {
+      "mode": "timeout",
+      "W_max_cyc": 900,
+      "gamma_timeout": 0.001,
+      "gamma_stall": null,
+      "plugin_id": "builtin.timeout_v1",
+      "contention_group": "link_0"
+    }
+  },
+  "passes": [
+    {
+      "name": "ltc-envelope-synth",
+      "dag_hash": "sha256:a10f0001a10f0001a10f0001a10f0001a10f0001a10f0001a10f0001a10f0001",
+      "lut_hash": "sha256:b42c0009b42c0009b42c0009b42c0009b42c0009b42c0009b42c0009b42c0009",
+      "lut_entry_count": 3
+    },
+    {
+      "name": "ltc-qsink-schedule",
+      "dag_hash": "sha256:c91d0002c91d0002c91d0002c91d0002c91d0002c91d0002c91d0002c91d0002"
+    },
+    {
+      "name": "ltc-hazard-verify",
+      "dag_hash": "sha256:e54a0003e54a0003e54a0003e54a0003e54a0003e54a0003e54a0003e54a0003",
+      "program_eps_suffix_entry": 0.00618,
+      "tail_excerpt_eps_suffix": 7.529e-05
+    }
+  ],
+  "selected": {
+    "admitted_d": 9,
+    "admitted_pool": 400,
+    "profile_hash": "sha256:9f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e1",
+    "D_buf_cyc": 14,
+    "H_max_cyc": 9,
+    "spec_cap_cyc": 9,
+    "T_prog_cyc": 100000000,
+    "M_max": 2,
+    "arithmetic": {
+      "eps_max": 0.01,
+      "program_eps_suffix_entry": 0.00618,
+      "eps_fault_events": 2.04e-05,
+      "eps_tail_overflow": 0.0001996,
+      "eps_wc": 0.0064,
+      "eps_slack": 0.0036
+    },
+    "template_lut_sym": "lut_sc_grid_2d_d9",
+    "template_lut_hash": "sha256:b42c0009b42c0009b42c0009b42c0009b42c0009b42c0009b42c0009b42c0009",
+    "stall_verdict": {
+      "mode": "timeout",
+      "K_merges": 4,
+      "W_max_cyc": 900,
+      "r_cyc_resid_wc": 1.9e-07,
+      "wait_hazard_det": 0.000684,
+      "eps_slack": 0.0036,
+      "pr_any_timeout": 0.00042,
+      "gamma_timeout": 0.001,
+      "passed": true
+    },
+    "resid_tmpl_id": 1
+  },
+  "candidates_trace": [
+    {
+      "d": 7,
+      "pool": 150,
+      "stage": "hazard",
+      "status": "REJECT",
+      "eps_wc": 0.0142,
+      "reason": "eps_slack_negative"
+    },
+    {
+      "d": 7,
+      "pool": 300,
+      "stage": "hazard",
+      "status": "REJECT",
+      "eps_wc": 0.0142,
+      "reason": "eps_slack_negative"
+    },
+    {
+      "d": 9,
+      "pool": 200,
+      "stage": "stall",
+      "status": "REJECT",
+      "eps_wc": 0.0064,
+      "pr_any_timeout": 0.012,
+      "reason": "gamma_timeout_exceeded"
+    },
+    {
+      "d": 9,
+      "pool": 400,
+      "stage": "stall",
+      "status": "ADMIT_CANDIDATE",
+      "eps_wc": 0.0064,
+      "D_buf_cyc": 14,
+      "pr_any_timeout": 0.00042
+    },
+    {
+      "d": 11,
+      "pool": 300,
+      "stage": "stall",
+      "status": "REJECT",
+      "eps_wc": 0.0071,
+      "D_buf_cyc": 21,
+      "reason": "gamma_timeout_exceeded"
+    },
+    {
+      "d": 11,
+      "pool": 600,
+      "stage": "stall",
+      "status": "ADMIT_CANDIDATE",
+      "eps_wc": 0.0071,
+      "D_buf_cyc": 21,
+      "pr_any_timeout": 0.00038
+    },
+    {
+      "d": 13,
+      "pool": 400,
+      "stage": "envelope",
+      "status": "REJECT",
+      "D_buf_cyc": 34,
+      "reason": "D_buf_exceeds_hw_max"
+    },
+    {
+      "d": 13,
+      "pool": 800,
+      "stage": "envelope",
+      "status": "REJECT",
+      "D_buf_cyc": 34,
+      "reason": "D_buf_exceeds_hw_max"
+    }
+  ],
+  "selection_rule": "min_eps_wc over ADMIT_CANDIDATE",
+  "selected_objective_value": 0.0064,
+  "witness_hash": "sha256:279367959991f83f7b7347d81a930dcde30e67d8a4a643fa1d96ba8e4e2e0b46"
+}

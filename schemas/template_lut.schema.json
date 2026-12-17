@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qt-ltc.local/schemas/v1.0/template_lut.schema.json",
+  "title": "LTC v1.0 Hardware-Only Defect Template LUT",
+  "description": "Schema for single-patch hardware defect template lookup tables synthesized by qt-ltc synth-lut (ADR-015). Uses bare symbol names (no leading @). Semantic rules beyond JSON Schema—unique entry IDs across template_lut, id=0 clean reservation, and profile-specific V2 floor d_eff >= max(3, min(t_dec_table.d_clean))—are enforced by synthesize_template_lut and verifier invariant V2.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "template_lut_sym",
+    "template_lut"
+  ],
+  "properties": {
+    "template_lut_sym": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z_][A-Za-z0-9_.$]*$"
+    },
+    "template_lut": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/templateEntry"
+      }
+    }
+  },
+  "$defs": {
+    "safeNonNegInt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "safePosInt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "templateEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "d_eff",
+        "w_cut",
+        "p_cyc",
+        "d_eps_drop",
+        "t_dec_ns"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "d_eff": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 9007199254740991
+        },
+        "w_cut": {
+          "$ref": "#/$defs/safePosInt"
+        },
+        "p_cyc": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0
+        },
+        "d_eps_drop": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "t_dec_ns": {
+          "$ref": "#/$defs/safeNonNegInt"
+        }
+      }
+    }
+  }
+}

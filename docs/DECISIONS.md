@@ -1,0 +1,130 @@
+# Architecture Decision Records (`qt-ltc`)
+
+All decisions below are **LOCKED** for `ltc` v1.0. Coding agents must treat these as hard constraints rather than refactoring targets.
+
+---
+
+## ADR-001: Repository Folder vs. Package Naming
+- **Status:** Locked
+- **Decision:** Keep the local workspace directory `qt/`, but name the installable Python package `qt_ltc` and CLI executable `qt-ltc`.
+- **Rationale:** The bare name `qt` collides with Qt GUI bindings on PyPI and common system paths. Locking the distinct package name upfront avoids a repository-wide import rename before publication.
+
+---
+
+## ADR-002: Pure Python 3.12–3.14 Stack for Milestones M0–M5 with Clean Rust Migration Boundary
+- **Status:** Locked
+- **Decision:** Implement Milestones M0–M5 in strictly typed Python 3.12–3.14 (verified on host Python 3.14.4; `mypy --strict`, `ruff`, `pytest`) using pre-built Windows wheels (`stim==1.16.0`, `pymatching==2.4.0`, `llvmlite==0.50.0`, `jcs==0.3.0`). Enforce strict module isolation so `core/` and `verifier/` have zero dependency on scientific or LLVM libraries.
+- **Rationale:** All physics and LLVM emission dependencies ship native Windows wheels for Python 3.12–3.14 (verified on host Python 3.14.4), giving the fastest path to an end-to-end working vertical slice without FFI boilerplate. Keeping `core/` and `verifier/` pure and communicating across file/JSON boundaries allows porting the verifier and admission CLI to a standalone Rust binary later with zero schema changes.
+
+---
+
+## ADR-003: Physical QEC Cycles (`_cyc`) and Nanoseconds (`_ns`) as the Sole Time Units
+- **Status:** Locked
+- **Decision:** Every stored timing attribute in MLIR, QIR, and witness JSON uses physical QEC cycles (`latency_cyc`, `D_buf_cyc`, `H_max_cyc`, `spec_cap_cyc`, `max_sink_cyc`, `W_max_cyc`, `T_prog_cyc`) or nanoseconds (`tau_se_ns`, `t_io_ns`, `t_dec0_ns`, `t_dec_ns`, `t_solve_wc_ns`). Logical rounds are never stored as attributes.
+- **Rationale:** Mixing logical rounds and physical QEC cycles causes factor-of-`d` bugs across code conversions (`d_comm` to `d_comp`), epoch write-fence deadlines, and remote seam merges (`remote_seam_merge` runs `seam_d` physical cycles consuming `2*seam_d - 1` pairs per cycle, totaling `seam_d * (2*seam_d - 1)` pairs).
+
+---
+
+## ADR-004: Default-Deny QIR Projection (`qir_ltc_projection_jcs_v1`) Over Raw Bitcode Hashing
+- **Status:** Locked
+- **Decision:** Never hash raw LLVM `.bc` bitcode or `llvm-dis` text. Project the lowered QIR module into a canonical JSON structure (`module_metadata` + RPO CFG + 5-key `{op, args, attrs, res, ltc}` instructions) enforced by a closed default-deny allowlist, then hash via RFC 8785 JCS + SHA-256.
+- **Key Allowlist/Rejection Rules:**
+  - **Types:** `i1, i8, i16, i32, i64, f64, ptr` (`addrspace(0)` only, normalized to `"ptr"`); `void` is return-only. All aggregates, vectors, non-zero address spaces, and module globals are rejected.
+  - **Constants:** `undef`, `poison`, and `zeroinitializer` are rejected (timing and branch-horizon soundness requirement).
+  - **Opcodes:** Direct named non-varargs `call`, `alloca`/`load`/`store` (non-volatile, non-atomic), core integer/float ALU, `icmp`/`fcmp`/`select`, scalar casts (`zext`, `sext`, `trunc`, `sitofp`, `uitofp`, `fptosi`, `fptoui`), `phi`, `br`, `br_cond`, `switch`, `ret`. `getelementptr`, `frem`, indirect calls, atomics, exceptions, `unreachable`, and `freeze` are rejected.
+  - **`frem` exclusion:** Excluded intentionally because lowering to target `libm fmod` breaks static WCET bounds.
+  - **Call/param attributes:** Closed 10-item strip allowlist (`signext`, `zeroext`, `noundef`, `nonnull`, `readonly`, `nocapture`, `nofree`, `nosync`, `willreturn`, `tail`) assuming a single fixed `__quantum__ltc__*` runtime ABI. All unlisted attributes (`musttail`, `notail`, `byval`, `inalloca`, `sret`, `preallocated`, `byref`, `align N`, LLVM 21+ `captures(...)`) are rejected. (`align N` is documented as a safe future one-line strip extension.)
+  - **Instruction flags:** Strip `nsw`/`nuw` (post-optimization refinement strip assuming strict wrapping execution downstream). Reject all 8 fast-math flags (`fast`, `nnan`, `ninf`, `nsz`, `arcp`, `contract`, `afn`, `reassoc`) and all other poison flags (`exact`, `disjoint`, `samesign`, `nneg`). Strict IEEE-754 emission is mandatory for `fcmp` determinism.
+  - **Debug & optimizer stripping:** Strip `source_filename`, `target datalayout/triple`, `!dbg`, LLVM 19+ `DbgRecord`, `llvm.dbg.*`, `llvm.lifetime.*`, `llvm.assume`, `llvm.experimental.noalias.*`, and `llvm.ident` before SSA numbering.
+- **Rationale:** Raw bitcode diverges across LLVM versions (17/18/19/22), use-list order, and metadata numbering, while metadata-only hashing misses instruction/barrier mutations. Default-deny ages safely against future LLVM opcodes and attributes.
+
+---
+
+## ADR-005: `llvmlite` 0.50.0 Is Emit-and-Validate Only; Parsing Uses Recursive-Descent Over Textual IR
+- **Status:** Locked
+- **Decision:** Use `llvmlite.ir` solely to construct QIR LLVM IR with named metadata (`!qir.ltc.*`) and instruction metadata (`!ltc.*`), and use `llvmlite.binding.parse_assembly()` / `parse_bitcode()` strictly for LLVM syntax verification and normalizing incoming `.bc` files into textual `.ll`. Extract `qir_ltc_projection_jcs_v1` using our own recursive-descent LLVM IR text parser.
+- **Rationale:** `llvmlite.binding` (`ModuleRef`/`ValueRef`) does not expose named metadata tables or per-instruction metadata attachments, and PyQIR does not expose arbitrary instruction metadata. Bridging `.bc` to text via `llvmlite.binding` and parsing with a deterministic recursive-descent parser works natively on Windows with zero C++ compilation.
+
+---
+
+## ADR-006: Acyclic Dual-Hash Witness Chain and 12-Slot QIR Symmetry (`V10a/b/c`)
+- **Status:** Locked
+- **Decision:** Eliminate the witness/IR hash cycle via the 5-step sequence:
+  1. Hash pre-stamp MLIR (`witness_hash = ""`) -> `verified_ir_hash`.
+  2. Hash QIR projection (`admitted[11] = ""`) -> `verified_qir_hash` (`null` when `artifact_scope == "mlir_only"`).
+  3. Assemble witness JSON containing both hashes (omitting `witness_hash`).
+  4. Hash canonical witness JSON -> `witness_hash`.
+  5. Stamp `witness_hash` into witness JSON, `#ltc.admitted_contract.witness_hash`, and `!qir.ltc.admitted[11]`.
+  Enforce `V10a` (witness self-hash), `V10b` (pre-stamp IR and QIR projection hashes with blank `""` literal), and `V10c` (field-by-field equality across all 11 non-hash fields of `#ltc.admitted_contract` and the symmetric 12-slot `!qir.ltc.admitted` tuple, float tolerance `<= 1e-15`).
+- **Rationale:** Preserves attribute arity before and after stamping, allows QIR runtimes to validate witnesses without an MLIR parser, and catches schema-drift bugs that hashes alone cannot detect.
+
+---
+
+## ADR-007: RFC 8785 JCS Canonicalization via `jcs >= 0.3.0`
+- **Status:** Locked
+- **Decision:** Use `jcs` (`>=0.3.0`) for all RFC 8785 JCS byte serialization (`witness_hash` and `qir_ltc_projection_jcs_v1`), with all JSON integers constrained within the I-JSON exact-double safe range `[-2^53 + 1, 2^53 - 1]`.
+- **Rationale:** `jcs 0.3.0` raises `ValueError` instead of silently rounding integers above `2^53 - 1`, preventing hash collisions between distinct large integers. All `ltc` v1.0 integer fields (including `T_prog_cyc` up to multi-year QEC runs at `1e6` cycles/sec) sit orders of magnitude below `2^53 - 1` (`~9.0e15`).
+
+---
+
+## ADR-008: Custom Canonical Serializer for `mlir_generic_canonical_ssa_v1`
+- **Status:** Locked
+- **Decision:** Implement a dedicated canonical printer for `mlir_generic_canonical_ssa_v1` that outputs generic op syntax, expands all attribute/type aliases inline, strips locations and root `builtin.module` `sym_name`, sorts top-level symbol ops by `(sym_name, op_name)` and dictionary keys lexicographically, traverses CFG blocks in fixed-successor RPO (`[true, false]`, ascending switch cases) and nested regions in region-index order (`0, 1, ...`), and formats every `f64` attribute as lowercase IEEE-754 hex (`0x` + 16 hex digits).
+- **Rationale:** Standard MLIR `--mlir-print-op-generic` does not force IEEE-754 hex-float formatting or canonical RPO/top-level ordering across toolchains.
+
+---
+
+## ADR-009: Circuit-Level Dropout Injection in Stim with SI1000 Noise
+- **Status:** Locked
+- **Decision:** Characterize defect templates (`clean`, `bulk`, `edge`, `corner` up to `k_max`) by rewriting the rotated surface-code **Stim circuit** (disabling faulty data/ancilla/coupler elements and constructing merged super-stabilizer schedules under SI1000 circuit noise including idle depolarization), then extracting a graphlike DEM via `circuit.detector_error_model(decompose_errors=True)`.
+- **Rationale:** Manually deleting DEM edges does not model super-stabilizer physics and injects undecomposed hyperedges that PyMatching rejects.
+
+---
+
+## ADR-010: Separate Physics Measurement From Hardware Latency Curves
+- **Status:** Locked
+- **Decision:** Use Stim + PyMatching strictly to compute `d_eff`, logical cycle error rate `p_cyc(delta)`, syndrome-weight distributions `P(w | delta, p_phys)`, and `w_cut`. Source decoder latency models (`t_io_ns`, `t_dec0_ns`, piecewise `t_dec_table`, and survival functions `S(t | delta, w)`) from parameterized hardware profiles (such as the SKYTALE `d=3,5,7,9` dataset) rather than CPU `decode_batch()` timing.
+- **Rationale:** PyMatching v2 Sparse Blossom runs sub-microsecond per round on CPU up to `d=17`, and CPU execution contains neither FPGA packetization floors (`~4.1 us`) nor QECi transport latency.
+
+---
+
+## ADR-011: Stall-Model Isolation and Explicit Open-Research Quarantine
+- **Status:** Locked
+- **Decision:** Ship `ltc` v1.0 with two checkable stall modes: `prefill` (deterministic `W_i = 0`, checking spatial pool capacity and TTL `last_merge_cyc + last_merge_seam_d <= T_expire_cyc`) and `timeout` (deterministic wait-hazard ceiling `K * W_max_cyc * r_cyc_wc <= eps_slack` plus admission-side `gamma_timeout` estimator). Quarantine the open correlated aging-pool queueing bound (G1 + G4) behind `mode = "correlated_queue_plugin"`.
+- **Rationale:** Independent Chernoff bounds underestimate correlated tail risk on a shared heralding link with depolarizing `direct -> distill -> discard` aging. Isolating G1 + G4 behind a named plugin interface keeps v1.0 mathematically honest.
+
+---
+
+## ADR-012: Thin Vertical Slice Before Broad Ingestion Adapters
+- **Status:** Locked
+- **Decision:** Build the first end-to-end executable pipeline around Stim surface-code circuits + hardware profile JSON -> `template_lut` -> admission sweep -> `ltc` MLIR/QIR + verified witness bundle, before adding Qiskit, OpenQASM 3, or Slurm/QRMI adapters.
+- **Rationale:** Zero external tools currently emit `ltc` IR. Proving the full pipeline from a real Stim circuit to a verified witness eliminates the cold-start gap and validates every contract layer together.
+
+---
+
+## ADR-013: Explicit Residual Hazard Binding (`ltc.active_patches` / `ltc.resid_tmpl_id`) and Closed 9-Gate Clifford ABI
+- **Status:** Locked
+- **Decision:** Require explicit module attributes `ltc.active_patches : i32` (`> 0`) and `ltc.resid_tmpl_id : i32` on every `ltc` v1.0 MLIR module (and record `selected.resid_tmpl_id` in the witness) so the verifier derives residual cycle hazard deterministically as `r_cyc_resid = active_patches * template_lut[resid_tmpl_id].p_cyc` without back-solving from `eps_suffix` or trusting unverified witness fields. Enforce unique template `id` values across `template_lut` and `!qir.ltc.lut`, enforce physical domain bounds (`0.0 < p_cyc <= 1.0`, `0.0 <= d_eps_drop <= 1.0`, `t_dec_ns >= 0`), and bind `resid_tmpl_id` to `k_resid`: when `k_resid == 0`, require `resid_tmpl_id == 0`, `entry.d_eff == profile.d`, and `entry.kind == "clean"`; when `k_resid > 0`, require `resid_tmpl_id != 0`, `entry.d_eff < profile.d`, and `entry.kind != "clean"`. Enforce a closed 9-gate allowlist `{"I", "X", "Y", "Z", "H", "S", "Sdg", "SX", "SXdg"}` for `ltc.cond_clifford` and `__quantum__ltc__cond_{i,x,y,z,h,s,sdg,sx,sxdg}` across MLIR validation, QIR lowering, and QIR projection.
+- **Rationale:** Deriving `r_cyc_resid` by subtracting `error_cost` from `eps_suffix` creates a circular check where mutually inconsistent IR mutations cancel out, duplicate `id` entries risk silent last-wins LUT masking, unconstrained `resid_tmpl_id` could substitute an under-degraded template when `k_resid > 0`, and an open string-interpolated callee surface risks injecting arbitrary unverified `__quantum__ltc__*` symbols into QIR.
+
+---
+
+## ADR-014: Scoped Structural-Defect Suppression for Downstream CFG/SSA Hazard Checks
+- **Status:** Locked
+- **Decision:** When static verification detects any function-level CFG or SSA defect (`LTC_CFG_MALFORMED`, `LTC_UNDEFINED_BLOCK`, `LTC_DUPLICATE_SSA`, `LTC_UNDEFINED_SSA`), suppress only CFG/SSA-dependent hazard and timeline checks (`V6` operation/DAG-edge `eps_suffix` monotonicity walk, `V9` `prefill` TTL accumulation check, and `V9` `timeout` wait-hazard ceiling) within that pass. Keep all module-level configuration checks (`V1`–`V5`, `V6` `ltc.schedule_verified == true`, `V9` `gamma_timeout` / `gamma_stall` non-null checks, and `V9` `prefill` `admitted_pool` check) and local typing/linearity checks (`V7`–`V8`) unconditionally active.
+- **Rationale:** Suppressing CFG/SSA-dependent suffix and timeline arithmetic prevents spurious `V6_SUFFIX_NON_MONOTONE` or `V9_*` failures caused by broken edges or duplicate SSA names, without hiding independent module-level configuration errors behind an unrelated function defect.
+
+---
+
+## ADR-015: Milestone 3 Physics LUT Synthesis Rules (`qt-ltc synth-lut`)
+- **Status:** Locked
+- **Decision:** Lock the following physics-to-contract rules for `src/qt_ltc/physics/` and `schemas/template_lut.schema.json`:
+  1. **Template ID reservation:** `id = 0` is strictly reserved for the undeformed clean patch (`kind = "clean"`, `d_eff = profile.d`). Deformed templates receive unique sequential IDs `id >= 1` (`bulk_1_data`, `edge_1_data`, `corner_1_data`, `bulk_1_ancilla`, `edge_1_coupl`, etc.) with `d_eff < profile.d`.
+  2. **Per-cycle `p_cyc` estimator (Wilson 95% upper bound):** Sample `N` shots over `rounds` QEC cycles using Stim SI1000 circuit noise and PyMatching v2. Compute the Wilson score upper confidence endpoint `P_L_upper` (`z = 1.959963984540054`, the two-sided 95% / one-sided 97.5% normal quantile) on total logical failure count `k / N`, then convert to per-physical-QEC-cycle hazard via `p_cyc = 1.0 - (1.0 - P_L_upper) ** (1.0 / rounds)`. This guarantees `0.0 < p_cyc <= 1.0` even when `k = 0`, satisfying `V2_INVALID_P_CYC` conservatively for `V5`.
+     - *Shot-count note:* Wilson upper bounds scale as `z^2 / N` at `k = 0` (e.g., `P_L_upper ≈ 3.84e-4` at `N = 10^4`). At `eps_max = 1e-2` and `active_patches = 50`, achieving `p_cyc` bounds below `~1e-7` requires `N >= 10^6` shots. `qt-ltc synth-lut` reports the shot count and raw failure count in CLI metadata/stderr diagnostics so downstream `qt-ltc admit` users know when to tighten `--shots`; increasing `--shots` is the sole lever.
+  3. **Per-cycle syndrome weight `w_cut`:** Group detector indices by time coordinate `t` from `circuit.get_detector_coordinates()` and compute per-cycle firing weights across all interior full QEC cycles (`0 < t < max_t`). Flatten all `(shot x interior_cycle)` observations into a single 1D empirical distribution `w_flat`, and set `w_cut = int(ceil(quantile(w_flat, 1.0 - alpha_cut)))`. If all sampled cycles have `w = 0`, clamp to `w_cut = 1` and emit a diagnostic warning, guaranteeing `w_cut >= 1` (`V2_INVALID_WCUT`).
+  4. **Late-verdict / tail hazard `d_eps_drop`:** Measure conditional failure risk when the strong decoder drops a verdict or `w > w_cut` using the Wilson upper bound (`z = 1.959963984540054`) on observed `w > w_cut` tail events (converted to per-cycle increment) when at least 100 tail events occur; when fewer than 100 tail events occur, fall back conservatively to the un-decoded / trivial-correction per-cycle logical failure rate `p_unreconciled_cyc` (Wilson upper bound on raw observable flips with zero decoder correction) clamped to `[p_cyc, 1.0]`.
+  5. **Hardware-anchored `t_dec_ns`:** `profile.t_dec_table` **MUST** include an exact row at `d_clean = profile.d`; if absent, `qt-ltc synth-lut` exits with `CLI_IO_ERROR` (no top-end extrapolation). Using `t_dec_clean(d)` and `w_cut_clean(d)` from that row, compute `t_dec_ns = max(baseline_t_dec(floor_tabulated(d_eff)), ceil(t_dec_clean(d) * max(1.0, w_cut / w_cut_clean(d))))`. Never use PyMatching CPU wall-clock time (`ADR-010`).
+  6. **Distance floor guard:** Refuse to emit a `V2`-compliant LUT entry if `d_eff < max(3, min(profile.t_dec_table.d_clean))` (e.g., `d = 3` bulk data dropout yields `d_eff = 2 < 3`).
+  7. **Hardware-only LUT scope & symbol normalization:** `template_lut.schema.json` stores single-patch hardware characterization (`template_lut_sym` + `template_lut`), omits program-level `active_patches` (an MLIR/`admit` input), and requires `template_lut_sym` to be a bare symbol matching `^[A-Za-z_][A-Za-z0-9_.$]*$` (matching `AdmittedContract.template_lut_sym`). When `template_lut_sym` is omitted, `synthesize_template_lut` derives `lut_<sanitized_machine>_d<d>` by mapping characters outside `[A-Za-z0-9_.$]` in `profile.machine` to `_` (falling back to `"machine"` if empty after trimming); explicit `template_lut_sym` values are validated strictly against the pattern after stripping any optional leading `@`. Downstream `k_resid == 0` contracts require `clean` (`id = 0`), and semantic cross-entry constraints that JSON Schema cannot express directly (`unique id` values across entries, profile-dependent `V2` distance floor `d_eff >= max(3, min(profile.t_dec_table.d_clean))`) are enforced by `synthesize_template_lut` and `V2`.
+- **Rationale:** Keeps synthesized LUT artifacts physically monotonic under dropouts, conservatively sound under zero-failure Monte Carlo samples, input-agnostic across future producers, and guaranteed to pass `V2`/`V3` without weakening verifier bounds.
