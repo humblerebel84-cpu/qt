@@ -85,7 +85,6 @@ mypy_path = "src"
 module = [
     "jcs",
     "llvmlite",
-    "llvmlite.*",
     "pymatching",
     "stim",
 ]

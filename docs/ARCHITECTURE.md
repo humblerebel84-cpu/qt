@@ -342,7 +342,7 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 
 | Code | Subsystem | Trigger Condition |
 | :--- | :--- | :--- |
-| `PARSE_MLIR_SYNTAX` | `core/mlir_parser` | Malformed token, unbalanced delimiter, or unsupported MLIR syntax |
+| `PARSE_MLIR_SYNTAX` | `core/mlir_parser`, `qir/emitter`, `verifier` | Malformed token, unbalanced delimiter, unsupported MLIR syntax, or missing/invalid required `ltc.*` lowering attribute / malformed branch shape |
 | `PARSE_MLIR_NON_SYMBOL_TOP_OP` | `core/mlir_parser` | Top-level op inside `builtin.module` lacks a symbol name |
 | `PARSE_LLVM_SYNTAX` | `qir/llvm_parser` | Malformed textual LLVM IR or `llvmlite.binding` verification failure |
 | `SCHEMA_VALIDATION_FAILED` | `verifier/engine` | Input JSON fails `schemas/*.schema.json` validation |
@@ -354,8 +354,8 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 
 | Code | Invariant | Trigger Condition |
 | :--- | :--- | :--- |
-| `LTC_OP_ARITY_MISMATCH` | `TYPING` | `ltc.*` op or `func.return` has wrong operand or result count |
-| `LTC_OP_TYPE_MISMATCH` | `TYPING` | `ltc.*` op or `func.return` operand/result type mismatches contract |
+| `LTC_OP_ARITY_MISMATCH` | `TYPING` | `ltc.*` op, `func.return`, branch arguments, entry block args, or `cf.switch` successor count has wrong operand/result/argument count |
+| `LTC_OP_TYPE_MISMATCH` | `TYPING` | `ltc.*` op, `func.return`, `cf.cond_br` condition, entry block arg, or branch argument type mismatches the exact MLIR type contract (structural for `lqubit`/`factory_slot`/`seam_batch`; scalar for `i1`/`i32`/`i64`/`f64`) |
 | `LTC_INVALID_GATE` | `TYPING` | `ltc.cond_clifford` gate outside `{"I","X","Y","Z","H","S","Sdg","SX","SXdg"}` |
 | `LTC_CFG_MALFORMED` | `CFG` | Empty function/region, duplicate block labels, missing/early terminator, or duplicate/out-of-range `cf.switch` case value |
 | `LTC_UNDEFINED_SSA` | `TYPING` | Reference to undefined or non-dominating SSA operand in verifier or QIR emitter |
@@ -404,7 +404,7 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | Code | Trigger Condition |
 | :--- | :--- |
 | `QIR_MISSING_METADATA` | Required `!qir.ltc.*` named metadata node missing or `!qir.ltc.admitted` arity `!= 12` |
-| `QIR_PROHIBITED_TYPE` | Unlisted type (struct, array, vector, scalable vector, `half`, `bfloat`, `fp128`, `token`) |
+| `QIR_PROHIBITED_TYPE` | Unlisted type (struct, array, vector, scalable vector, `half`, `bfloat`, `fp128`, `token`) or multi-result MLIR function rejected at verification/lowering |
 | `QIR_VOID_NON_RETURN` | `void` appears as parameter or SSA value type |
 | `QIR_NONZERO_ADDRSPACE` | Pointer carries `addrspace(N)` with `N != 0` |
 | `QIR_PROHIBITED_CONSTANT` | `undef`, `poison`, or `zeroinitializer` encountered |
@@ -415,7 +415,7 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | `QIR_PROHIBITED_ATTR` | Call or parameter carries attribute outside the 10-item strip allowlist (`musttail`, `notail`, `byval`, `inalloca`, `sret`, `preallocated`, `byref`, `align N`, `captures(...)`, etc.) |
 | `QIR_PROHIBITED_POISON_FLAG` | Instruction carries `exact`, `disjoint`, `samesign`, or `nneg` |
 | `QIR_PROHIBITED_FASTMATH` | Float instruction carries any of `fast`, `nnan`, `ninf`, `nsz`, `arcp`, `contract`, `afn`, `reassoc` |
-| `QIR_UNLOWERABLE_OP` | Structured MLIR op (`scf.if`, `scf.yield`) passed to `qir/emitter`, or malformed CFG / lowered branch mismatch |
+| `QIR_UNLOWERABLE_OP` | MLIR op outside closed regionless allowlist (`scf.if`, `scf.yield`, `scf.for`, `scf.while`, custom ops), region-carrying allowlisted op, duplicate function symbol, branch to entry block, or unsupported lowering / malformed CFG / branch mismatch rejected at MLIR parse, verification, or `qir/emitter`; lower structured control flow with `--convert-scf-to-cf` before `qt-ltc verify` |
 | `QIR_INVALID_CALLEE` | Callee name contains whitespace/control chars or unlisted `__quantum__ltc__*` symbol |
 
 ### 4.4 Admission Gate and Supervisor Codes

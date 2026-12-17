@@ -200,7 +200,7 @@ Every fixture below takes the valid golden `.ll` file and injects one prohibited
 
 | Test ID | Layer | Mutation Applied | Expected Result |
 | :--- | :---: | :--- | :--- |
-| `DET-NEQ-01` | MLIR | Flip `scf.if` `then` and `else` regions or swap `cf.cond_br` true/false targets | Distinct `verified_ir_hash` |
+| `DET-NEQ-01` | MLIR | Swap `cf.cond_br` true/false targets (`scf.if` rejected with `QIR_UNLOWERABLE_OP` in v1.0) | Distinct `verified_ir_hash` |
 | `DET-NEQ-02` | QIR | Change `load i32, ptr %0` to `load i64, ptr %0` | Distinct `verified_qir_hash` |
 | `DET-NEQ-03` | QIR | Change `icmp eq i32 %0, %1` to `icmp slt i32 %0, %1` | Distinct `verified_qir_hash` |
 | `DET-NEQ-04` | QIR | Change `!ltc.cyc !{i32 18}` to `!ltc.cyc !{i32 19}` on `t_inject` | Distinct `verified_qir_hash` |

@@ -179,15 +179,14 @@ def test_det_eq_05_decimal_float_variants_canonicalize_to_same_hex_hash() -> Non
 
 
 @pytest.mark.determinism
-def test_det_neq_01_scf_if_and_cf_cond_br_order_changes_digest() -> None:
+def test_det_neq_01_cf_cond_br_order_changes_digest_and_scf_if_rejected() -> None:
     header = _load_valid_mlir_text().split("  func.func @distributed_t_gadget_tail")[0]
 
-    scf_a = (
+    scf_pretty = (
         header
         + """  func.func @branch_test(%c : i1, %q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">) -> !ltc.lqubit<family="rotated_surface", d=9, orient="xz"> {
     %r = scf.if %c -> (!ltc.lqubit<family="rotated_surface", d=9, orient="xz">) {
-      %q1 = ltc.patch_rotate %q {latency_cyc = 27 : i32, error_cost = 2.1e-7 : f64, branch_class = #ltc.branch<"pauli_deferred">, component_id = 0 : i32, eps_suffix = 1.0e-5 : f64} : (!ltc.lqubit<family="rotated_surface", d=9, orient="xz">) -> !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
-      scf.yield %q1 : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
+      scf.yield %q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
     } else {
       scf.yield %q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
     }
@@ -196,23 +195,28 @@ def test_det_neq_01_scf_if_and_cf_cond_br_order_changes_digest() -> None:
 }
 """
     )
-    scf_b = (
+    scf_generic = (
         header
         + """  func.func @branch_test(%c : i1, %q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">) -> !ltc.lqubit<family="rotated_surface", d=9, orient="xz"> {
-    %r = scf.if %c -> (!ltc.lqubit<family="rotated_surface", d=9, orient="xz">) {
+    %r = "scf.if"(%c) ({
       scf.yield %q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
-    } else {
-      %q1 = ltc.patch_rotate %q {latency_cyc = 27 : i32, error_cost = 2.1e-7 : f64, branch_class = #ltc.branch<"pauli_deferred">, component_id = 0 : i32, eps_suffix = 1.0e-5 : f64} : (!ltc.lqubit<family="rotated_surface", d=9, orient="xz">) -> !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
-      scf.yield %q1 : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
-    }
+    }, {
+      scf.yield %q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
+    }) : (i1) -> !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
     return %r : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
   }
 }
 """
     )
-    assert compute_verified_ir_hash(parse_mlir(scf_a)) != compute_verified_ir_hash(
-        parse_mlir(scf_b)
-    )
+    for bad_scf in (scf_pretty, scf_generic):
+        with pytest.raises(LtcError) as exc_scf:
+            parse_mlir(bad_scf)
+        assert exc_scf.value.diagnostic.code == ErrorCode.QIR_UNLOWERABLE_OP
+        assert "--convert-scf-to-cf" in exc_scf.value.diagnostic.message
+        assert "ltc v1.0" in exc_scf.value.diagnostic.message
+        assert "qt-ltc verify" in exc_scf.value.diagnostic.message
+        assert "v0.1" not in exc_scf.value.diagnostic.message
+        assert "ltc-verify" not in exc_scf.value.diagnostic.message
 
     cfg_a = (
         header
@@ -231,6 +235,80 @@ def test_det_neq_01_scf_if_and_cf_cond_br_order_changes_digest() -> None:
     assert compute_verified_ir_hash(parse_mlir(cfg_a)) != compute_verified_ir_hash(
         parse_mlir(cfg_b)
     )
+
+
+@pytest.mark.determinism
+def test_closed_op_allowlist_rejects_scf_siblings_custom_ops_and_regions() -> None:
+    header = _load_valid_mlir_text().split("  func.func @distributed_t_gadget_tail")[0]
+    lq = '!ltc.lqubit<family="rotated_surface", d=9, orient="xz">'
+
+    def _bad_module(body_line: str) -> str:
+        return (
+            header
+            + "  func.func @bad_op(%q : "
+            + lq
+            + ", %c : i1) -> "
+            + lq
+            + " {\n"
+            + body_line
+            + "    func.return %q : "
+            + lq
+            + "\n  }\n}\n"
+        )
+
+    scf_bodies = [
+        "    %r = scf.yield %q : " + lq + "\n",
+        "    %r = scf.for %c { }\n",
+        "    %r = scf.while %c { }\n",
+        '    %r = "scf.yield"(%q) : (' + lq + ") -> " + lq + "\n",
+        '    %r = "scf.for"() : () -> ()\n',
+        '    %r = "scf.while"() : () -> ()\n',
+    ]
+    for body_line in scf_bodies:
+        with pytest.raises(LtcError) as exc_scf:
+            parse_mlir(_bad_module(body_line))
+        assert exc_scf.value.diagnostic.code == ErrorCode.QIR_UNLOWERABLE_OP
+        msg = exc_scf.value.diagnostic.message
+        assert "ltc v1.0" in msg
+        assert "--convert-scf-to-cf" in msg
+        assert "qt-ltc verify" in msg
+        assert "v0.1" not in msg
+        assert "ltc-verify" not in msg
+
+    custom_bodies = [
+        "    %r = foo.bar\n",
+        '    %r = "foo.bar"(%q) : (' + lq + ") -> " + lq + "\n",
+    ]
+    for body_line in custom_bodies:
+        with pytest.raises(LtcError) as exc_custom:
+            parse_mlir(_bad_module(body_line))
+        assert exc_custom.value.diagnostic.code == ErrorCode.QIR_UNLOWERABLE_OP
+        msg = exc_custom.value.diagnostic.message
+        assert "closed ltc v1.0 MLIR op allowlist" in msg
+        assert "directly lowerable to QIR" in msg
+        assert "v0.1" not in msg
+        assert "ltc-verify" not in msg
+
+    region_op = (
+        '    %r = "ltc.patch_rotate"(%q) ({ return %q : '
+        + lq
+        + " }) : ("
+        + lq
+        + ") -> "
+        + lq
+        + "\n"
+    )
+    with pytest.raises(LtcError) as exc_region:
+        parse_mlir(_bad_module(region_op))
+    assert exc_region.value.diagnostic.code == ErrorCode.QIR_UNLOWERABLE_OP
+    assert "Region-carrying MLIR op 'ltc.patch_rotate'" in exc_region.value.diagnostic.message
+    assert "ltc v1.0" in exc_region.value.diagnostic.message
+
+    generic_region_ret = '    "func.return"(%q) ({ return %q : ' + lq + " }) : (" + lq + ") -> ()\n"
+    with pytest.raises(LtcError) as exc_region_ret:
+        parse_mlir(_bad_module(generic_region_ret))
+    assert exc_region_ret.value.diagnostic.code == ErrorCode.QIR_UNLOWERABLE_OP
+    assert "Region-carrying MLIR op 'func.return'" in exc_region_ret.value.diagnostic.message
 
 
 @pytest.mark.determinism

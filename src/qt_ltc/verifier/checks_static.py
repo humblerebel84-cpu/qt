@@ -2,7 +2,17 @@ from __future__ import annotations
 
 import math
 
-from qt_ltc.core.constants import ALLOWED_CLIFFORD_GATES, switch_case_bounds
+from qt_ltc.core.constants import (
+    ALLOWED_CFG_TERMINATORS,
+    ALLOWED_CLIFFORD_GATES,
+    ALLOWED_MLIR_OPS,
+    CFG_BRANCH_OPS,
+    is_valid_ltc_type,
+    llvm_type_kind,
+    region_carrying_op_message,
+    switch_case_bounds,
+    unsupported_mlir_op_message,
+)
 from qt_ltc.core.errors import Diagnostic, ErrorCode
 from qt_ltc.core.model import (
     AttrValue,
@@ -20,10 +30,6 @@ from qt_ltc.core.ssa_checks import validate_function_ssa_and_dominance
 from qt_ltc.qir.model import QirModuleBundle
 
 _VALID_FAULT_CLASSES = frozenset({"ancilla", "coupler", "data"})
-_FUNC_TERMINATORS = frozenset({"func.return", "cf.br", "cf.cond_br", "cf.switch"})
-_SCF_TERMINATORS = frozenset({"scf.yield"})
-_ALL_TERMINATORS = _FUNC_TERMINATORS | _SCF_TERMINATORS
-_BRANCH_OPS = frozenset({"cf.br", "cf.cond_br", "cf.switch"})
 _STRUCTURAL_SUPPRESSION_CODES = frozenset(
     {
         ErrorCode.LTC_CFG_MALFORMED,
@@ -80,6 +86,346 @@ def _get_float_attr(attrs: dict[str, AttrValue], key: str) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
     return None
+
+
+def _append_required_attr_diag(
+    func_sym: str,
+    op_name: str,
+    key: str,
+    kind: str,
+    actual: AttrValue | None,
+    diags: list[Diagnostic],
+) -> None:
+    diags.append(
+        Diagnostic(
+            code=ErrorCode.PARSE_MLIR_SYNTAX,
+            invariant="QIR_LOWER",
+            message=f"Operation {op_name!r} missing required {kind} attribute {key!r}",
+            location=f"@{func_sym}",
+            expected=kind,
+            actual=repr(actual),
+        )
+    )
+
+
+def _check_ltc_op_attrs(func_sym: str, op: MlirOp, diags: list[Diagnostic]) -> None:
+    """Validate ltc.* attributes required for direct QIR lowering (emitter parity)."""
+    attrs = _attr_map(op)
+    op_name = op.op_name
+
+    branch_class = attrs.get("branch_class")
+    if not isinstance(branch_class, str):
+        _append_required_attr_diag(func_sym, op_name, "branch_class", "string", branch_class, diags)
+
+    for key in ("latency_cyc", "component_id"):
+        val = attrs.get(key)
+        if not (isinstance(val, int) and not isinstance(val, bool)):
+            _append_required_attr_diag(func_sym, op_name, key, "integer", val, diags)
+
+    for key in ("eps_suffix", "error_cost"):
+        val = attrs.get(key)
+        if not (isinstance(val, (int, float)) and not isinstance(val, bool)):
+            _append_required_attr_diag(func_sym, op_name, key, "float", val, diags)
+
+    if op_name == "ltc.code_convert":
+        for key in ("src_d", "dst_d"):
+            val = attrs.get(key)
+            if not (isinstance(val, int) and not isinstance(val, bool)):
+                _append_required_attr_diag(func_sym, op_name, key, "integer", val, diags)
+    elif op_name == "ltc.remote_seam_merge":
+        val = attrs.get("seam_d")
+        if not (isinstance(val, int) and not isinstance(val, bool)):
+            _append_required_attr_diag(func_sym, op_name, "seam_d", "integer", val, diags)
+
+    if branch_class == "clifford_sinkable":
+        val = attrs.get("max_sink_cyc")
+        if not (isinstance(val, int) and not isinstance(val, bool)):
+            _append_required_attr_diag(func_sym, op_name, "max_sink_cyc", "integer", val, diags)
+
+
+def _validate_branch_args_static(
+    func_sym: str,
+    ctx: str,
+    arg_names: tuple[str, ...],
+    succ_blk: MlirBlock,
+    env: dict[str, LtcType],
+    diags: list[Diagnostic],
+) -> None:
+    """Mirror emitter branch argument arity/type validation using exact MLIR types."""
+    if len(arg_names) != len(succ_blk.args):
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.LTC_OP_ARITY_MISMATCH,
+                invariant="TYPING",
+                message=(
+                    f"Branch {ctx} to {succ_blk.label} supplies {len(arg_names)} argument(s), "
+                    f"expected {len(succ_blk.args)}"
+                ),
+                location=f"@{func_sym}",
+                expected=str(len(succ_blk.args)),
+                actual=str(len(arg_names)),
+            )
+        )
+        return
+
+    for arg_name, (_, expected_ty) in zip(arg_names, succ_blk.args, strict=True):
+        if arg_name not in env:
+            continue
+        actual_ty = env[arg_name]
+        if actual_ty != expected_ty:
+            actual_kind = (
+                llvm_type_kind(actual_ty) if is_valid_ltc_type(actual_ty) else repr(actual_ty)
+            )
+            expected_kind = (
+                llvm_type_kind(expected_ty) if is_valid_ltc_type(expected_ty) else repr(expected_ty)
+            )
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.LTC_OP_TYPE_MISMATCH,
+                    invariant="TYPING",
+                    message=(
+                        f"Branch {ctx} to {succ_blk.label} argument {arg_name} type "
+                        f"{actual_ty} mismatches target arg type {expected_ty} "
+                        f"(lowered LLVM kind {actual_kind} != {expected_kind})"
+                    ),
+                    location=f"@{func_sym}",
+                    expected=str(expected_ty),
+                    actual=str(actual_ty),
+                )
+            )
+
+
+def _check_cf_br_op(
+    func_sym: str,
+    op: MlirOp,
+    env: dict[str, LtcType],
+    block_by_label: dict[str, MlirBlock],
+    diags: list[Diagnostic],
+) -> None:
+    if op.results or len(op.successors) != 1:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.PARSE_MLIR_SYNTAX,
+                invariant="QIR_LOWER",
+                message="cf.br requires exactly 1 successor and 0 results",
+                location=f"@{func_sym}",
+            )
+        )
+        return
+    succ_blk = block_by_label.get(op.successors[0])
+    if succ_blk is None:
+        return
+    _validate_branch_args_static(func_sym, op.op_name, op.operands, succ_blk, env, diags)
+
+
+def _check_cf_cond_br_op(
+    func_sym: str,
+    op: MlirOp,
+    env: dict[str, LtcType],
+    block_by_label: dict[str, MlirBlock],
+    diags: list[Diagnostic],
+) -> None:
+    if op.results or len(op.successors) != 2 or len(op.operands) < 1:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.PARSE_MLIR_SYNTAX,
+                invariant="QIR_LOWER",
+                message="cf.cond_br requires 2 successors, >= 1 operand, and 0 results",
+                location=f"@{func_sym}",
+            )
+        )
+        return
+
+    cond_name = op.operands[0]
+    if cond_name in env:
+        cond_ty = env[cond_name]
+        cond_valid = is_valid_ltc_type(cond_ty)
+        cond_kind = llvm_type_kind(cond_ty) if cond_valid else repr(cond_ty)
+        if cond_valid and cond_kind != "i1":
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.LTC_OP_TYPE_MISMATCH,
+                    invariant="TYPING",
+                    message=f"cf.cond_br condition {cond_name} must have type i1, got {cond_ty}",
+                    location=f"@{func_sym}",
+                    expected="i1",
+                    actual=str(cond_ty),
+                )
+            )
+
+    attrs = _attr_map(op)
+    seg_sizes = attrs.get("operand_segment_sizes")
+    n_true: int
+    n_false: int
+    if seg_sizes is None:
+        if len(op.operands) != 1:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.LTC_OP_ARITY_MISMATCH,
+                    invariant="TYPING",
+                    message="cf.cond_br with branch operands requires operand_segment_sizes",
+                    location=f"@{func_sym}",
+                    expected="1",
+                    actual=str(len(op.operands)),
+                )
+            )
+            return
+        n_true = 0
+        n_false = 0
+    else:
+        if not isinstance(seg_sizes, tuple) or len(seg_sizes) != 3:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.PARSE_MLIR_SYNTAX,
+                    invariant="QIR_LOWER",
+                    message=f"Invalid operand_segment_sizes on cf.cond_br: {seg_sizes!r}",
+                    location=f"@{func_sym}",
+                )
+            )
+            return
+        seg0_raw, n_true_raw, n_false_raw = seg_sizes
+        if (
+            not isinstance(seg0_raw, int)
+            or isinstance(seg0_raw, bool)
+            or not isinstance(n_true_raw, int)
+            or isinstance(n_true_raw, bool)
+            or not isinstance(n_false_raw, int)
+            or isinstance(n_false_raw, bool)
+        ):
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.PARSE_MLIR_SYNTAX,
+                    invariant="QIR_LOWER",
+                    message=f"Invalid operand_segment_sizes on cf.cond_br: {seg_sizes!r}",
+                    location=f"@{func_sym}",
+                )
+            )
+            return
+        seg0 = seg0_raw
+        n_true = n_true_raw
+        n_false = n_false_raw
+        if seg0 != 1 or n_true < 0 or n_false < 0 or (1 + n_true + n_false) != len(op.operands):
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.LTC_OP_ARITY_MISMATCH,
+                    invariant="TYPING",
+                    message=(
+                        f"cf.cond_br operand_segment_sizes {seg_sizes!r} mismatches "
+                        f"{len(op.operands)} operand(s)"
+                    ),
+                    location=f"@{func_sym}",
+                )
+            )
+            return
+
+    true_lbl, false_lbl = op.successors
+    true_blk = block_by_label.get(true_lbl)
+    false_blk = block_by_label.get(false_lbl)
+    if true_blk is None or false_blk is None:
+        return
+
+    true_args = op.operands[1 : 1 + n_true]
+    false_args = op.operands[1 + n_true :]
+    _validate_branch_args_static(func_sym, f"{op.op_name}[true]", true_args, true_blk, env, diags)
+    _validate_branch_args_static(
+        func_sym, f"{op.op_name}[false]", false_args, false_blk, env, diags
+    )
+    if true_lbl == false_lbl and true_args != false_args:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.QIR_UNLOWERABLE_OP,
+                invariant="QIR_LOWER",
+                message=(
+                    f"cf.cond_br to identical destination {true_lbl!r} with differing branch "
+                    f"args {true_args} != {false_args} is unsupported in QIR lowering"
+                ),
+                location=f"@{func_sym}",
+                expected=str(true_args),
+                actual=str(false_args),
+            )
+        )
+
+
+def _check_function_lowerability(
+    func: MlirFunc,
+    env: dict[str, LtcType],
+    diags: list[Diagnostic],
+) -> None:
+    """Close verifier-vs-emitter lowerability gaps for functions and branch ops."""
+    if len(func.result_types) > 1:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.QIR_PROHIBITED_TYPE,
+                invariant="QIR_LOWER",
+                message=(
+                    f"Function @{func.sym_name} returns {len(func.result_types)} values "
+                    "(max 1 allowed in QIR)"
+                ),
+                location=f"@{func.sym_name}",
+                expected="<= 1",
+                actual=str(len(func.result_types)),
+            )
+        )
+
+    if not func.body.blocks:
+        return
+
+    entry_blk = func.body.blocks[0]
+    if entry_blk.args:
+        if len(entry_blk.args) != len(func.params):
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.LTC_OP_ARITY_MISMATCH,
+                    invariant="TYPING",
+                    message=(
+                        f"Entry block of @{func.sym_name} arg count ({len(entry_blk.args)}) "
+                        f"mismatches function param count ({len(func.params)})"
+                    ),
+                    location=f"@{func.sym_name}:{entry_blk.label}",
+                    expected=str(len(func.params)),
+                    actual=str(len(entry_blk.args)),
+                )
+            )
+        else:
+            for (arg_name, arg_ty), (_, param_ty) in zip(entry_blk.args, func.params, strict=True):
+                if arg_ty != param_ty:
+                    diags.append(
+                        Diagnostic(
+                            code=ErrorCode.LTC_OP_TYPE_MISMATCH,
+                            invariant="TYPING",
+                            message=(
+                                f"Entry block arg {arg_name} type {arg_ty} mismatches "
+                                f"function param type {param_ty}"
+                            ),
+                            location=f"@{func.sym_name}:{entry_blk.label}",
+                            expected=str(param_ty),
+                            actual=str(arg_ty),
+                        )
+                    )
+
+    block_by_label = {blk.label: blk for blk in func.body.blocks}
+    entry_label = entry_blk.label
+    for blk in func.body.blocks:
+        for idx, op in enumerate(blk.ops):
+            if entry_label in op.successors:
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.QIR_UNLOWERABLE_OP,
+                        invariant="QIR_LOWER",
+                        message=(
+                            f"Branch to entry block {entry_label!r} in @{func.sym_name} is "
+                            "unsupported in QIR lowering (entry block may not have predecessors)"
+                        ),
+                        location=f"@{func.sym_name}:{blk.label}[{idx}]",
+                        actual=entry_label,
+                    )
+                )
+            if op.op_name == "cf.br":
+                _check_cf_br_op(func.sym_name, op, env, block_by_label, diags)
+            elif op.op_name == "cf.cond_br":
+                _check_cf_cond_br_op(func.sym_name, op, env, block_by_label, diags)
+            elif op.op_name == "cf.switch":
+                _check_cf_switch_op(func.sym_name, op, env, block_by_label, diags)
 
 
 def resolve_r_cyc_resid(module: MlirModule) -> tuple[float | None, tuple[Diagnostic, ...]]:
@@ -514,14 +860,17 @@ def _check_cf_switch_op(
     func_sym: str,
     op: MlirOp,
     env: dict[str, LtcType],
+    block_by_label: dict[str, MlirBlock],
     diags: list[Diagnostic],
 ) -> None:
     if op.results or len(op.operands) != 1 or not op.successors:
         diags.append(
             Diagnostic(
-                code=ErrorCode.LTC_CFG_MALFORMED,
-                invariant="CFG",
-                message=f"cf.switch in @{func_sym} requires 1 operand, >= 1 successor, and 0 results",
+                code=ErrorCode.PARSE_MLIR_SYNTAX,
+                invariant="QIR_LOWER",
+                message=(
+                    f"cf.switch in @{func_sym} requires 1 operand, >= 1 successor, and 0 results"
+                ),
                 location=f"@{func_sym}",
             )
         )
@@ -530,13 +879,17 @@ def _check_cf_switch_op(
     if op.operands[0] not in env:
         return
     sel_ty = env[op.operands[0]]
-    if not isinstance(sel_ty, str) or sel_ty not in _INT_BIT_WIDTHS:
+    if not isinstance(sel_ty, str) or sel_ty not in ("i1", "i32", "i64"):
         diags.append(
             Diagnostic(
-                code=ErrorCode.LTC_CFG_MALFORMED,
-                invariant="CFG",
-                message=f"cf.switch selector {op.operands[0]} must have integer type, got {sel_ty!r}",
+                code=ErrorCode.LTC_OP_TYPE_MISMATCH,
+                invariant="TYPING",
+                message=(
+                    f"cf.switch selector {op.operands[0]} must have lowerable integer type "
+                    f"(i1, i32, i64), got {sel_ty!r}"
+                ),
                 location=f"@{func_sym}",
+                expected="i1, i32, or i64",
                 actual=str(sel_ty),
             )
         )
@@ -549,8 +902,8 @@ def _check_cf_switch_op(
         if not isinstance(case_vals_raw, tuple):
             diags.append(
                 Diagnostic(
-                    code=ErrorCode.LTC_CFG_MALFORMED,
-                    invariant="CFG",
+                    code=ErrorCode.PARSE_MLIR_SYNTAX,
+                    invariant="QIR_LOWER",
                     message=f"cf.switch case_values must be tuple of integers, got {case_vals_raw!r}",
                     location=f"@{func_sym}",
                 )
@@ -560,8 +913,8 @@ def _check_cf_switch_op(
             if not isinstance(cv, int) or isinstance(cv, bool):
                 diags.append(
                     Diagnostic(
-                        code=ErrorCode.LTC_CFG_MALFORMED,
-                        invariant="CFG",
+                        code=ErrorCode.PARSE_MLIR_SYNTAX,
+                        invariant="QIR_LOWER",
                         message=f"cf.switch case value {cv!r} must be an integer",
                         location=f"@{func_sym}",
                     )
@@ -572,13 +925,15 @@ def _check_cf_switch_op(
     if len(op.successors) != 1 + len(case_vals):
         diags.append(
             Diagnostic(
-                code=ErrorCode.LTC_CFG_MALFORMED,
-                invariant="CFG",
+                code=ErrorCode.LTC_OP_ARITY_MISMATCH,
+                invariant="TYPING",
                 message=(
                     f"cf.switch successor count ({len(op.successors)}) mismatches "
                     f"1 + len(case_values) ({1 + len(case_vals)})"
                 ),
                 location=f"@{func_sym}",
+                expected=str(1 + len(case_vals)),
+                actual=str(len(op.successors)),
             )
         )
         return
@@ -607,6 +962,47 @@ def _check_cf_switch_op(
                 )
             )
 
+    dest_ctxs: list[tuple[str, str]] = [(op.successors[0], "cf.switch[default]")]
+    for case_val, dest_lbl in zip(case_vals, op.successors[1:], strict=True):
+        dest_ctxs.append((dest_lbl, f"cf.switch[{case_val}]"))
+    checked_labels: set[str] = set()
+    for dest_lbl, ctx in dest_ctxs:
+        if dest_lbl in checked_labels:
+            continue
+        checked_labels.add(dest_lbl)
+        succ_blk = block_by_label.get(dest_lbl)
+        if succ_blk is None:
+            continue
+        _validate_branch_args_static(func_sym, ctx, (), succ_blk, env, diags)
+
+
+def _check_op_allowlist(module: MlirModule, diags: list[Diagnostic]) -> None:
+    """Enforce the closed regionless MLIR op allowlist over function bodies."""
+    for func in module.functions:
+        for blk in func.body.blocks:
+            for idx, op in enumerate(blk.ops):
+                loc = f"@{func.sym_name}:{blk.label}[{idx}]"
+                if op.op_name not in ALLOWED_MLIR_OPS:
+                    diags.append(
+                        Diagnostic(
+                            code=ErrorCode.QIR_UNLOWERABLE_OP,
+                            invariant="CFG",
+                            message=unsupported_mlir_op_message(op.op_name),
+                            location=loc,
+                            actual=op.op_name,
+                        )
+                    )
+                elif op.regions:
+                    diags.append(
+                        Diagnostic(
+                            code=ErrorCode.QIR_UNLOWERABLE_OP,
+                            invariant="CFG",
+                            message=region_carrying_op_message(op.op_name),
+                            location=loc,
+                            actual=op.op_name,
+                        )
+                    )
+
 
 def _check_region_ops_typing(
     func_sym: str,
@@ -615,13 +1011,14 @@ def _check_region_ops_typing(
     env: dict[str, LtcType],
     specs: dict[str, tuple[tuple[str, ...], tuple[str, ...]]],
     diags: list[Diagnostic],
-    *,
-    expected_yield_types: tuple[LtcType, ...] | None = None,
 ) -> None:
     for blk in region.blocks:
         for op in blk.ops:
+            if op.op_name not in ALLOWED_MLIR_OPS:
+                continue
             spec = specs.get(op.op_name)
             if spec is not None:
+                _check_ltc_op_attrs(func_sym, op, diags)
                 _check_op_sig(func_sym, op, env, spec[0], spec[1], diags)
                 if op.op_name == "ltc.cond_clifford":
                     gate = _attr_map(op).get("gate")
@@ -636,8 +1033,6 @@ def _check_region_ops_typing(
                                 actual=str(gate),
                             )
                         )
-            elif op.op_name == "cf.switch":
-                _check_cf_switch_op(func_sym, op, env, diags)
             elif op.op_name == "func.return":
                 if len(op.results) != 0 or len(op.operands) != len(func_result_types):
                     diags.append(
@@ -674,54 +1069,48 @@ def _check_region_ops_typing(
                                 actual=str(actual_ty),
                             )
                         )
-            elif op.op_name == "scf.yield" and expected_yield_types is not None:
-                if len(op.results) != 0 or len(op.operands) != len(expected_yield_types):
-                    diags.append(
-                        Diagnostic(
-                            code=ErrorCode.LTC_OP_ARITY_MISMATCH,
-                            invariant="TYPING",
-                            message=(
-                                f"scf.yield in @{func_sym} expected "
-                                f"{len(expected_yield_types)} operand(s), got {len(op.operands)}"
-                            ),
-                            location=f"@{func_sym}:{blk.label}",
-                            expected=str(len(expected_yield_types)),
-                            actual=str(len(op.operands)),
-                        )
-                    )
-                else:
-                    for idx, (operand_name, exp_ty) in enumerate(
-                        zip(op.operands, expected_yield_types, strict=True)
-                    ):
-                        if operand_name not in env:
-                            continue
-                        actual_ty = env[operand_name]
-                        if actual_ty != exp_ty:
-                            diags.append(
-                                Diagnostic(
-                                    code=ErrorCode.LTC_OP_TYPE_MISMATCH,
-                                    invariant="TYPING",
-                                    message=(
-                                        f"scf.yield operand {idx} ({operand_name}) type {actual_ty} "
-                                        f"does not match enclosing scf.if result type {exp_ty}"
-                                    ),
-                                    location=f"@{func_sym}:{blk.label}",
-                                    expected=str(exp_ty),
-                                    actual=str(actual_ty),
-                                )
-                            )
 
-            sub_yield = tuple(ty for _, ty in op.results) if op.op_name == "scf.if" else None
-            for sub in op.regions:
-                _check_region_ops_typing(
-                    func_sym,
-                    func_result_types,
-                    sub,
-                    env,
-                    specs,
-                    diags,
-                    expected_yield_types=sub_yield,
-                )
+
+def _check_function_type_validity(func: MlirFunc, diags: list[Diagnostic]) -> None:
+    """Reject unsupported AST MLIR types fail-closed before any lowering/kind mapping."""
+    func_loc = f"@{func.sym_name}"
+
+    def _append_unsupported(context: str, ty: object, location: str) -> None:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.LTC_OP_TYPE_MISMATCH,
+                invariant="TYPING",
+                message=f"{context} has unsupported LTC type {ty!r}",
+                location=location,
+                expected="lqubit, factory_slot, seam_batch, i1, i32, i64, or f64",
+                actual=repr(ty),
+            )
+        )
+
+    for param_name, param_ty in func.params:
+        if not is_valid_ltc_type(param_ty):
+            _append_unsupported(f"Function parameter {param_name}", param_ty, func_loc)
+    for result_idx, result_ty in enumerate(func.result_types):
+        if not is_valid_ltc_type(result_ty):
+            _append_unsupported(f"Function result {result_idx}", result_ty, func_loc)
+
+    def walk_region(region: MlirRegion) -> None:
+        for blk in region.blocks:
+            blk_loc = f"@{func.sym_name}:{blk.label}"
+            for arg_name, arg_ty in blk.args:
+                if not is_valid_ltc_type(arg_ty):
+                    _append_unsupported(f"Block argument {arg_name}", arg_ty, blk_loc)
+            for op_idx, op in enumerate(blk.ops):
+                op_loc = f"@{func.sym_name}:{blk.label}[{op_idx}]"
+                for res_name, res_ty in op.results:
+                    if not is_valid_ltc_type(res_ty):
+                        _append_unsupported(
+                            f"Operation {op.op_name!r} result {res_name}", res_ty, op_loc
+                        )
+                for sub in op.regions:
+                    walk_region(sub)
+
+    walk_region(func.body)
 
 
 def _check_op_typing(module: MlirModule, diags: list[Diagnostic]) -> None:
@@ -732,16 +1121,29 @@ def _check_op_typing(module: MlirModule, diags: list[Diagnostic]) -> None:
         "ltc.t_inject": (("lqubit", "factory_slot"), ("lqubit", "i1")),
         "ltc.cond_clifford": (("lqubit", "i1"), ("lqubit",)),
     }
+    seen_func_names: set[str] = set()
     for func in module.functions:
+        if func.sym_name in seen_func_names:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.QIR_UNLOWERABLE_OP,
+                    invariant="QIR_LOWER",
+                    message=f"Duplicate function symbol @{func.sym_name} in module",
+                    location=f"@{func.sym_name}",
+                    actual=func.sym_name,
+                )
+            )
+        seen_func_names.add(func.sym_name)
+        _check_function_type_validity(func, diags)
         diags.extend(validate_function_ssa_and_dominance(func))
         env = _collect_func_types(func)
         _check_region_ops_typing(func.sym_name, func.result_types, func.body, env, specs, diags)
+        _check_function_lowerability(func, env, diags)
 
 
 def _check_region_cfg(
     region: MlirRegion,
     func_sym: str,
-    valid_terminators: frozenset[str],
     context: str,
     diags: list[Diagnostic],
 ) -> None:
@@ -787,7 +1189,7 @@ def _check_region_cfg(
             continue
 
         for idx, op in enumerate(blk.ops[:-1]):
-            if op.op_name in _ALL_TERMINATORS:
+            if op.op_name in ALLOWED_CFG_TERMINATORS:
                 diags.append(
                     Diagnostic(
                         code=ErrorCode.LTC_CFG_MALFORMED,
@@ -801,23 +1203,23 @@ def _check_region_cfg(
                 )
 
         tail_op = blk.ops[-1]
-        if tail_op.op_name not in valid_terminators:
+        if tail_op.op_name not in ALLOWED_CFG_TERMINATORS:
             diags.append(
                 Diagnostic(
                     code=ErrorCode.LTC_CFG_MALFORMED,
                     invariant="CFG",
                     message=(
                         f"Block {blk.label!r} in @{func_sym}:{context} must end with one of "
-                        f"{sorted(valid_terminators)}, got {tail_op.op_name!r}"
+                        f"{sorted(ALLOWED_CFG_TERMINATORS)}, got {tail_op.op_name!r}"
                     ),
                     location=f"@{func_sym}:{blk.label}",
-                    expected=str(sorted(valid_terminators)),
+                    expected=str(sorted(ALLOWED_CFG_TERMINATORS)),
                     actual=tail_op.op_name,
                 )
             )
 
         for idx, op in enumerate(blk.ops):
-            if op.op_name in _BRANCH_OPS or op.successors:
+            if op.op_name in CFG_BRANCH_OPS or op.successors:
                 for succ in op.successors:
                     if succ not in block_labels:
                         diags.append(
@@ -832,20 +1234,11 @@ def _check_region_cfg(
                                 actual=succ,
                             )
                         )
-            for sub_idx, sub in enumerate(op.regions):
-                sub_terms = _SCF_TERMINATORS if op.op_name.startswith("scf.") else _FUNC_TERMINATORS
-                _check_region_cfg(
-                    sub,
-                    func_sym,
-                    sub_terms,
-                    f"{blk.label}.{op.op_name}[{sub_idx}]",
-                    diags,
-                )
 
 
 def _check_cfg_well_formedness(module: MlirModule, diags: list[Diagnostic]) -> None:
     for func in module.functions:
-        _check_region_cfg(func.body, func.sym_name, _FUNC_TERMINATORS, "entry", diags)
+        _check_region_cfg(func.body, func.sym_name, "entry", diags)
 
 
 def _tail_entry_suffixes(
@@ -856,22 +1249,10 @@ def _tail_entry_suffixes(
     visiting: set[str],
     memo: dict[tuple[str, tuple[float, ...]], list[float]] | None = None,
 ) -> list[float]:
-    for idx, op in enumerate(ops):
+    for op in ops:
         if op.op_name.startswith("ltc."):
             s_val = _get_float_attr(_attr_map(op), "eps_suffix")
             return [s_val] if s_val is not None else []
-        if op.op_name == "scf.if":
-            after = _tail_entry_suffixes(
-                ops[idx + 1 :], blk, by_label, exit_suffixes, visiting, memo
-            )
-            out: list[float] = []
-            for sub in op.regions:
-                if sub.blocks:
-                    sub_by_lbl = {b.label: b for b in sub.blocks}
-                    out.extend(_block_entry_suffixes(sub.blocks[0], sub_by_lbl, after, set()))
-                else:
-                    out.extend(after)
-            return out
 
     if blk.ops and blk.ops[-1].successors:
         if blk.label in visiting:
@@ -965,19 +1346,6 @@ def _check_region_v6(
                                 )
                             )
                 downstream = [suffix_u]
-            elif op.op_name == "scf.if":
-                for sub in op.regions:
-                    _check_region_v6(sub, func_sym, r_cyc_resid, downstream, diags)
-                branch_entries: list[float] = []
-                for sub in op.regions:
-                    if sub.blocks:
-                        sub_by_lbl = {b.label: b for b in sub.blocks}
-                        branch_entries.extend(
-                            _block_entry_suffixes(sub.blocks[0], sub_by_lbl, downstream, set())
-                        )
-                    else:
-                        branch_entries.extend(downstream)
-                downstream = branch_entries
 
 
 def _check_v6(
@@ -1236,6 +1604,7 @@ def check_static_invariants(
     r_cyc_resid, resid_diags = resolve_r_cyc_resid(module)
     diags.extend(resid_diags)
 
+    _check_op_allowlist(module, diags)
     _check_cfg_well_formedness(module, diags)
     _check_op_typing(module, diags)
     has_structural_defect = any(d.code in _STRUCTURAL_SUPPRESSION_CODES for d in diags)

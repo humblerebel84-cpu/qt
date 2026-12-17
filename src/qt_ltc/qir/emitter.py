@@ -4,18 +4,24 @@ from typing import Any
 
 from llvmlite import ir
 
-from qt_ltc.core.constants import ALLOWED_CLIFFORD_GATES, switch_case_bounds
+from qt_ltc.core.constants import (
+    ALLOWED_CFG_TERMINATORS,
+    ALLOWED_CLIFFORD_GATES,
+    ALLOWED_MLIR_OPS,
+    llvm_type_kind,
+    region_carrying_op_message,
+    switch_case_bounds,
+    unsupported_mlir_op_message,
+)
 from qt_ltc.core.errors import Diagnostic, ErrorCode, LtcError
 from qt_ltc.core.model import (
     AttrValue,
-    FactorySlotType,
-    LqubitType,
     LtcType,
     MlirBlock,
     MlirFunc,
     MlirModule,
     MlirOp,
-    SeamBatchType,
+    MlirRegion,
 )
 from qt_ltc.core.ssa_checks import validate_function_ssa_and_dominance
 
@@ -25,10 +31,6 @@ _I64 = ir.IntType(64)
 _F64 = ir.DoubleType()
 _VOID = ir.VoidType()
 _PTR = ir.PointerType()
-
-_UNLOWERABLE_OPS = frozenset({"scf.if", "scf.yield"})
-_ALL_TERMINATORS = frozenset({"func.return", "cf.br", "cf.cond_br", "cf.switch", "scf.yield"})
-_LOWERABLE_TERMINATORS = frozenset({"func.return", "cf.br", "cf.cond_br", "cf.switch"})
 
 
 def _c_i32(value: int) -> Any:
@@ -44,13 +46,14 @@ def _c_f64(value: float) -> Any:
 
 
 def _lower_type(ty: LtcType) -> Any:
-    if isinstance(ty, (LqubitType, FactorySlotType, SeamBatchType)):
+    kind = llvm_type_kind(ty)
+    if kind == "ptr":
         return _PTR
-    if ty == "i1":
+    if kind == "i1":
         return _I1
-    if ty == "i32":
+    if kind == "i32":
         return _I32
-    if ty == "i64":
+    if kind == "i64":
         return _I64
     return _F64
 
@@ -168,6 +171,7 @@ def _attach_ltc_metadata(
     latency_cyc = _req_int_attr(attrs, "latency_cyc", op_name)
     eps_suffix = _req_float_attr(attrs, "eps_suffix", op_name)
     comp_id = _req_int_attr(attrs, "component_id", op_name)
+    _req_float_attr(attrs, "error_cost", op_name)
 
     branch_ops: list[Any] = [branch_class]
     if branch_class == "clifford_sinkable":
@@ -285,10 +289,28 @@ def _emit_module_metadata(
         lut_named.add(entry_md)
 
 
+def _collect_mlir_types(func: MlirFunc) -> dict[str, LtcType]:
+    env: dict[str, LtcType] = dict(func.params)
+
+    def walk_region(region: MlirRegion) -> None:
+        for blk in region.blocks:
+            for arg_name, arg_ty in blk.args:
+                env[arg_name] = arg_ty
+            for op in blk.ops:
+                for res_name, res_ty in op.results:
+                    env[res_name] = res_ty
+                for sub in op.regions:
+                    walk_region(sub)
+
+    walk_region(func.body)
+    return env
+
+
 def _validate_branch_args(
     arg_names: tuple[str, ...],
     succ_blk: MlirBlock,
     val_map: dict[str, Any],
+    mlir_types: dict[str, LtcType],
     ctx: str,
 ) -> None:
     if len(arg_names) != len(succ_blk.args):
@@ -303,6 +325,18 @@ def _validate_branch_args(
             actual=str(len(arg_names)),
         )
     for arg_name, (_, expected_ltc_ty) in zip(arg_names, succ_blk.args, strict=True):
+        actual_ltc_ty = mlir_types.get(arg_name)
+        if actual_ltc_ty != expected_ltc_ty:
+            raise LtcError.create(
+                ErrorCode.LTC_OP_TYPE_MISMATCH,
+                "QIR_LOWER",
+                (
+                    f"Branch {ctx} to {succ_blk.label} argument {arg_name} type "
+                    f"{actual_ltc_ty} mismatches target arg type {expected_ltc_ty}"
+                ),
+                expected=str(expected_ltc_ty),
+                actual=str(actual_ltc_ty),
+            )
         val = _lookup_val(val_map, arg_name, ctx)
         _expect_llvm_type(val, _lower_type(expected_ltc_ty), f"{ctx} -> {succ_blk.label}")
 
@@ -313,17 +347,24 @@ def _lower_op(
     builder: Any,
     op: MlirOp,
     val_map: dict[str, Any],
+    mlir_types: dict[str, LtcType],
     bb_map: dict[str, Any],
     block_by_label: dict[str, MlirBlock],
     cur_bb: Any,
     func_ret_ty: Any,
     pending_phis: list[tuple[str, tuple[str, ...], Any]],
 ) -> None:
-    if op.op_name in _UNLOWERABLE_OPS:
+    if op.op_name not in ALLOWED_MLIR_OPS:
         raise LtcError.create(
             ErrorCode.QIR_UNLOWERABLE_OP,
             "QIR_LOWER",
-            f"High-level MLIR op {op.op_name!r} must be lowered to CFG before QIR emission",
+            unsupported_mlir_op_message(op.op_name),
+        )
+    if op.regions:
+        raise LtcError.create(
+            ErrorCode.QIR_UNLOWERABLE_OP,
+            "QIR_LOWER",
+            region_carrying_op_message(op.op_name),
         )
 
     attrs = dict(op.attrs)
@@ -398,14 +439,14 @@ def _lower_op(
             cond_bit = _lookup_val(val_map, op.operands[1], op.op_name)
             _expect_llvm_type(q_in, _PTR, op.op_name)
             _expect_llvm_type(cond_bit, _I1, op.op_name)
-            gate = _req_str_attr(attrs, "gate", op.op_name)
-            if gate not in ALLOWED_CLIFFORD_GATES:
+            gate = attrs.get("gate")
+            if not isinstance(gate, str) or gate not in ALLOWED_CLIFFORD_GATES:
                 raise LtcError.create(
                     ErrorCode.LTC_INVALID_GATE,
                     "QIR_LOWER",
                     f"Gate {gate!r} on ltc.cond_clifford is not in allowed Clifford set",
                     expected=str(sorted(ALLOWED_CLIFFORD_GATES)),
-                    actual=gate,
+                    actual=str(gate),
                 )
             callee = _get_or_declare_runtime_fn(
                 llvm_mod, decls, f"__quantum__ltc__cond_{gate.lower()}", _VOID, [_PTR, _I1]
@@ -452,7 +493,7 @@ def _lower_op(
             succ_lbl = op.successors[0]
             succ_bb = _lookup_bb(bb_map, succ_lbl, op.op_name)
             succ_blk = block_by_label[succ_lbl]
-            _validate_branch_args(op.operands, succ_blk, val_map, op.op_name)
+            _validate_branch_args(op.operands, succ_blk, val_map, mlir_types, op.op_name)
             builder.branch(succ_bb)
             if op.operands:
                 pending_phis.append((succ_lbl, op.operands, cur_bb))
@@ -525,10 +566,10 @@ def _lower_op(
             false_args = op.operands[1 + n_true :]
 
             _validate_branch_args(
-                true_args, block_by_label[true_lbl], val_map, f"{op.op_name}[true]"
+                true_args, block_by_label[true_lbl], val_map, mlir_types, f"{op.op_name}[true]"
             )
             _validate_branch_args(
-                false_args, block_by_label[false_lbl], val_map, f"{op.op_name}[false]"
+                false_args, block_by_label[false_lbl], val_map, mlir_types, f"{op.op_name}[false]"
             )
             if true_lbl == false_lbl and true_args != false_args:
                 raise LtcError.create(
@@ -606,13 +647,13 @@ def _lower_op(
             default_lbl = op.successors[0]
             default_bb = _lookup_bb(bb_map, default_lbl, op.op_name)
             _validate_branch_args(
-                (), block_by_label[default_lbl], val_map, f"{op.op_name}[default]"
+                (), block_by_label[default_lbl], val_map, mlir_types, f"{op.op_name}[default]"
             )
             sw = builder.switch(val, default_bb)
             for case_val, dest_lbl in zip(case_vals, op.successors[1:], strict=True):
                 dest_bb = _lookup_bb(bb_map, dest_lbl, op.op_name)
                 _validate_branch_args(
-                    (), block_by_label[dest_lbl], val_map, f"{op.op_name}[{case_val}]"
+                    (), block_by_label[dest_lbl], val_map, mlir_types, f"{op.op_name}[{case_val}]"
                 )
                 const_case = ir.Constant(val.type, case_val)
                 if const_case.constant != case_val:
@@ -631,9 +672,9 @@ def _lower_op(
         ) from exc
 
     raise LtcError.create(
-        ErrorCode.QIR_PROHIBITED_OPCODE,
+        ErrorCode.QIR_UNLOWERABLE_OP,
         "QIR_LOWER",
-        f"MLIR operation {op.op_name!r} has no ltc v1.0 QIR lowering rule",
+        unsupported_mlir_op_message(op.op_name),
     )
 
 
@@ -672,20 +713,28 @@ def _validate_function_cfg_for_qir(func: MlirFunc) -> None:
                 )
                 continue
             for idx, op in enumerate(blk.ops):
-                if op.op_name in _UNLOWERABLE_OPS:
+                if op.op_name not in ALLOWED_MLIR_OPS:
                     diags.append(
                         Diagnostic(
                             code=ErrorCode.QIR_UNLOWERABLE_OP,
                             invariant="QIR_LOWER",
-                            message=(
-                                f"High-level MLIR op {op.op_name!r} must be lowered to CFG before "
-                                "QIR emission"
-                            ),
+                            message=unsupported_mlir_op_message(op.op_name),
                             location=f"@{func.sym_name}:{blk.label}[{idx}]",
+                            actual=op.op_name,
+                        )
+                    )
+                elif op.regions:
+                    diags.append(
+                        Diagnostic(
+                            code=ErrorCode.QIR_UNLOWERABLE_OP,
+                            invariant="QIR_LOWER",
+                            message=region_carrying_op_message(op.op_name),
+                            location=f"@{func.sym_name}:{blk.label}[{idx}]",
+                            actual=op.op_name,
                         )
                     )
             for idx, op in enumerate(blk.ops[:-1]):
-                if op.op_name in _ALL_TERMINATORS:
+                if op.op_name in ALLOWED_CFG_TERMINATORS:
                     diags.append(
                         Diagnostic(
                             code=ErrorCode.QIR_UNLOWERABLE_OP,
@@ -694,7 +743,7 @@ def _validate_function_cfg_for_qir(func: MlirFunc) -> None:
                             location=f"@{func.sym_name}:{blk.label}[{idx}]",
                         )
                     )
-            if blk.ops[-1].op_name not in _LOWERABLE_TERMINATORS:
+            if blk.ops[-1].op_name not in ALLOWED_CFG_TERMINATORS:
                 diags.append(
                     Diagnostic(
                         code=ErrorCode.QIR_UNLOWERABLE_OP,
@@ -707,9 +756,53 @@ def _validate_function_cfg_for_qir(func: MlirFunc) -> None:
                     )
                 )
 
+        entry_label = func.body.blocks[0].label
+        for blk in func.body.blocks:
+            for idx, op in enumerate(blk.ops):
+                if entry_label in op.successors:
+                    diags.append(
+                        Diagnostic(
+                            code=ErrorCode.QIR_UNLOWERABLE_OP,
+                            invariant="QIR_LOWER",
+                            message=(
+                                f"Branch to entry block {entry_label!r} in @{func.sym_name} is "
+                                "unsupported in QIR lowering (entry block may not have predecessors)"
+                            ),
+                            location=f"@{func.sym_name}:{blk.label}[{idx}]",
+                            actual=entry_label,
+                        )
+                    )
+
     diags.extend(validate_function_ssa_and_dominance(func))
     if diags:
         raise LtcError(diags[0], extra_diagnostics=tuple(diags[1:]))
+
+
+def _lowering_block_order(func: MlirFunc) -> list[MlirBlock]:
+    """Order reachable blocks in CFG RPO so dominating definitions lower before uses."""
+    blocks = func.body.blocks
+    if not blocks:
+        return []
+    by_label = {blk.label: blk for blk in blocks}
+    visited: set[str] = set()
+    postorder: list[str] = []
+
+    def visit(label: str) -> None:
+        if label in visited:
+            return
+        blk = by_label.get(label)
+        if blk is None:
+            return
+        visited.add(label)
+        if blk.ops:
+            for succ in reversed(blk.ops[-1].successors):
+                visit(succ)
+        postorder.append(label)
+
+    visit(blocks[0].label)
+    ordered = [by_label[label] for label in reversed(postorder)]
+    ordered.extend(blk for blk in blocks if blk.label not in visited)
+    return ordered
 
 
 def _emit_function(llvm_mod: Any, decls: dict[str, Any], func: MlirFunc) -> None:
@@ -733,6 +826,7 @@ def _emit_function(llvm_mod: Any, decls: dict[str, Any], func: MlirFunc) -> None
         ) from exc
 
     val_map: dict[str, Any] = {}
+    mlir_types = _collect_mlir_types(func)
     for (p_name, _), arg in zip(func.params, llvm_fn.args, strict=True):
         arg.name = p_name.lstrip("%")
         val_map[p_name] = arg
@@ -785,7 +879,7 @@ def _emit_function(llvm_mod: Any, decls: dict[str, Any], func: MlirFunc) -> None
 
     # Pass 2: Lower instructions inside each block and record branch incoming values.
     pending_phis: list[tuple[str, tuple[str, ...], Any]] = []
-    for blk in func.body.blocks:
+    for blk in _lowering_block_order(func):
         cur_bb = bb_map[blk.label]
         builder = ir.IRBuilder(cur_bb)
         for op in blk.ops:
@@ -795,6 +889,7 @@ def _emit_function(llvm_mod: Any, decls: dict[str, Any], func: MlirFunc) -> None
                 builder,
                 op,
                 val_map,
+                mlir_types,
                 bb_map,
                 block_by_label,
                 cur_bb,
@@ -832,8 +927,16 @@ def emit_qir_from_mlir(
     """Lower a verified ltc v1.0 MlirModule into textual QIR LLVM IR via llvmlite 0.50."""
     llvm_mod = ir.Module(name="")
     decls: dict[str, Any] = {}
+    seen_func_names: set[str] = set()
 
     for func in sorted(module.functions, key=lambda f: f.sym_name.encode("utf-8")):
+        if func.sym_name in seen_func_names:
+            raise LtcError.create(
+                ErrorCode.QIR_UNLOWERABLE_OP,
+                "QIR_LOWER",
+                f"Duplicate function symbol @{func.sym_name} in module",
+            )
+        seen_func_names.add(func.sym_name)
         _emit_function(llvm_mod, decls, func)
 
     _emit_module_metadata(llvm_mod, module, blank_witness_hash=blank_witness_hash)

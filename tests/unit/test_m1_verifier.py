@@ -408,17 +408,17 @@ def test_a1_a2_a3_op_arity_type_gate_and_return_validation() -> None:
     assert ErrorCode.LTC_INVALID_GATE in {d.code for d in res_a3.diagnostics}
 
 
-def test_v6_recurses_into_scf_if_then_and_else_regions() -> None:
+def test_v6_checks_diamond_cf_cond_br_branches_and_rejects_ast_scf_if() -> None:
     base_mod = parse_mlir(VALID_MLIR.read_text(encoding="utf-8"))
     fn = base_mod.functions[0]
     blk = fn.body.blocks[0]
 
-    # Build scf.if between t_inject and cond_clifford; cond_clifford has eps_suffix = 1.71e-6.
+    # Build cf.cond_br diamond between t_inject and cond_clifford; cond_clifford has eps_suffix = 1.71e-6.
     # patch_rotate op_hazard = 27 * 1.9e-7 + 2.1e-7 = 5.34e-6 -> branch needs >= 7.05e-6.
     q_t_name, q_t_ty = blk.ops[3].results[0]
     m_bit_name = blk.ops[3].results[1][0]
 
-    def _make_scf_if_module(then_suffix: float, else_suffix: float) -> Any:
+    def _make_diamond_cfg_module(then_suffix: float, else_suffix: float) -> Any:
         then_op = MlirOp(
             op_name="ltc.patch_rotate",
             results=(("%q_then", q_t_ty),),
@@ -431,7 +431,13 @@ def test_v6_recurses_into_scf_if_then_and_else_regions() -> None:
                 ("latency_cyc", 27),
             ),
         )
-        then_yield = MlirOp(op_name="scf.yield", results=(), operands=("%q_then",), attrs=())
+        then_br = MlirOp(
+            op_name="cf.br",
+            results=(),
+            operands=("%q_then",),
+            attrs=(),
+            successors=("^merge",),
+        )
 
         else_op = MlirOp(
             op_name="ltc.patch_rotate",
@@ -445,18 +451,22 @@ def test_v6_recurses_into_scf_if_then_and_else_regions() -> None:
                 ("latency_cyc", 27),
             ),
         )
-        else_yield = MlirOp(op_name="scf.yield", results=(), operands=("%q_else",), attrs=())
+        else_br = MlirOp(
+            op_name="cf.br",
+            results=(),
+            operands=("%q_else",),
+            attrs=(),
+            successors=("^merge",),
+        )
 
-        scf_if_op = MlirOp(
-            op_name="scf.if",
-            results=(("%q_sel", q_t_ty),),
+        cond_br = MlirOp(
+            op_name="cf.cond_br",
+            results=(),
             operands=(m_bit_name,),
             attrs=(),
-            regions=(
-                MlirRegion(blocks=(MlirBlock(label="^then", args=(), ops=(then_op, then_yield)),)),
-                MlirRegion(blocks=(MlirBlock(label="^else", args=(), ops=(else_op, else_yield)),)),
-            ),
+            successors=("^then", "^else"),
         )
+
         # Update t_inject eps_suffix so t_inject >= 1.342e-5 + max(then_suffix, else_suffix)
         new_t_inject = replace(
             blk.ops[3],
@@ -499,25 +509,90 @@ def test_v6_recurses_into_scf_if_then_and_else_regions() -> None:
                 for k, v in blk.ops[0].attrs
             ),
         )
-        new_blk = replace(
-            blk,
-            ops=(new_conv, new_rot, new_merge, new_t_inject, scf_if_op, new_cond, blk.ops[5]),
+        entry_blk = MlirBlock(
+            label="^entry",
+            args=blk.args,
+            ops=(new_conv, new_rot, new_merge, new_t_inject, cond_br),
         )
-        return replace(base_mod, functions=(replace(fn, body=MlirRegion(blocks=(new_blk,))),))
+        then_blk = MlirBlock(label="^then", args=(), ops=(then_op, then_br))
+        else_blk = MlirBlock(label="^else", args=(), ops=(else_op, else_br))
+        merge_blk = MlirBlock(
+            label="^merge",
+            args=(("%q_sel", q_t_ty),),
+            ops=(new_cond, blk.ops[5]),
+        )
+        return replace(
+            base_mod,
+            functions=(
+                replace(fn, body=MlirRegion(blocks=(entry_blk, then_blk, else_blk, merge_blk))),
+            ),
+        )
 
     # Valid when both branches >= 5.34e-6 + 1.71e-6 = 7.05e-6
-    res_ok = verify_parsed(_make_scf_if_module(7.05e-6, 7.05e-6))
+    res_ok = verify_parsed(_make_diamond_cfg_module(7.05e-6, 7.05e-6))
     assert res_ok.passed, f"Unexpected diagnostics: {res_ok.diagnostics}"
 
     # Underprovisioned then branch
-    res_bad_then = verify_parsed(_make_scf_if_module(6.90e-6, 7.05e-6))
+    res_bad_then = verify_parsed(_make_diamond_cfg_module(6.90e-6, 7.05e-6))
     assert not res_bad_then.passed
     assert ErrorCode.V6_SUFFIX_NON_MONOTONE in {d.code for d in res_bad_then.diagnostics}
 
     # Underprovisioned else branch
-    res_bad_else = verify_parsed(_make_scf_if_module(7.05e-6, 6.90e-6))
+    res_bad_else = verify_parsed(_make_diamond_cfg_module(7.05e-6, 6.90e-6))
     assert not res_bad_else.passed
     assert ErrorCode.V6_SUFFIX_NON_MONOTONE in {d.code for d in res_bad_else.diagnostics}
+
+    # Track B1 symmetry: AST-constructed scf.if fails verify_parsed() with QIR_UNLOWERABLE_OP
+    ast_scf_if = MlirOp(
+        op_name="scf.if",
+        results=(("%q_ast", q_t_ty),),
+        operands=(m_bit_name,),
+        attrs=(),
+        regions=(
+            MlirRegion(
+                blocks=(
+                    MlirBlock(
+                        label="^then",
+                        args=(),
+                        ops=(
+                            MlirOp(op_name="scf.yield", results=(), operands=(q_t_name,), attrs=()),
+                        ),
+                    ),
+                )
+            ),
+            MlirRegion(
+                blocks=(
+                    MlirBlock(
+                        label="^else",
+                        args=(),
+                        ops=(
+                            MlirOp(op_name="scf.yield", results=(), operands=(q_t_name,), attrs=()),
+                        ),
+                    ),
+                )
+            ),
+        ),
+    )
+    ast_scf_blk = replace(
+        blk,
+        ops=(
+            blk.ops[0],
+            blk.ops[1],
+            blk.ops[2],
+            blk.ops[3],
+            ast_scf_if,
+            replace(blk.ops[4], operands=("%q_ast", m_bit_name)),
+            blk.ops[5],
+        ),
+    )
+    res_ast_scf = verify_parsed(
+        replace(base_mod, functions=(replace(fn, body=MlirRegion(blocks=(ast_scf_blk,))),))
+    )
+    assert not res_ast_scf.passed
+    assert any(
+        d.code == ErrorCode.QIR_UNLOWERABLE_OP and "--convert-scf-to-cf" in d.message
+        for d in res_ast_scf.diagnostics
+    )
 
 
 def test_b1_b2_cfg_well_formedness_and_function_set_parity() -> None:
@@ -619,15 +694,15 @@ def test_b1_b2_cfg_well_formedness_and_function_set_parity() -> None:
     assert ErrorCode.V10C_FUNCTION_SET_MISMATCH in helper_codes
 
 
-def test_b3_non_circular_r_cyc_resid_scf_if_and_witness_k_merges_v9() -> None:
+def test_b3_non_circular_r_cyc_resid_and_witness_k_merges_v9() -> None:
     base_mod = parse_mlir(VALID_MLIR.read_text(encoding="utf-8"))
     fn = base_mod.functions[0]
 
-    # B3: scf.if op inherits exact 1.9e-7 r_cyc_resid (50 * 3.8e-9).
+    # B3: cf.cond_br diamond branches inherit exact 1.9e-7 r_cyc_resid (50 * 3.8e-9).
     # For patch_rotate (lat=27, error_cost=2.1e-7) exiting to 0.0:
     # - 5.34e-6 (using 1.9e-7) passes
     # - 3.126e-7 (old circular/single-patch rate 27*3.8e-9 + 2.1e-7) fails V6_SUFFIX_NON_MONOTONE!
-    def _scf_tail_mod(branch_suffix: float) -> Any:
+    def _diamond_tail_mod(branch_suffix: float) -> Any:
         q_in_name, q_in_ty = fn.params[0]
         then_op = MlirOp(
             op_name="ltc.patch_rotate",
@@ -653,45 +728,8 @@ def test_b3_non_circular_r_cyc_resid_scf_if_and_witness_k_merges_v9() -> None:
                 ("latency_cyc", 27),
             ),
         )
-        scf_if_op = MlirOp(
-            op_name="scf.if",
-            results=(("%q_sel", q_in_ty),),
-            operands=("%cond",),
-            attrs=(),
-            regions=(
-                MlirRegion(
-                    blocks=(
-                        MlirBlock(
-                            label="^then",
-                            args=(),
-                            ops=(
-                                then_op,
-                                MlirOp(
-                                    op_name="scf.yield", results=(), operands=("%q_then",), attrs=()
-                                ),
-                            ),
-                        ),
-                    )
-                ),
-                MlirRegion(
-                    blocks=(
-                        MlirBlock(
-                            label="^else",
-                            args=(),
-                            ops=(
-                                else_op,
-                                MlirOp(
-                                    op_name="scf.yield", results=(), operands=("%q_else",), attrs=()
-                                ),
-                            ),
-                        ),
-                    )
-                ),
-            ),
-        )
-        ret_op = MlirOp(op_name="func.return", results=(), operands=("%q_sel",), attrs=())
-        scf_fn = MlirFunc(
-            sym_name="b3_scf",
+        diamond_fn = MlirFunc(
+            sym_name="b3_diamond",
             params=(fn.params[0], ("%cond", "i1")),
             result_types=(q_in_ty,),
             body=MlirRegion(
@@ -699,19 +737,64 @@ def test_b3_non_circular_r_cyc_resid_scf_if_and_witness_k_merges_v9() -> None:
                     MlirBlock(
                         label="^entry",
                         args=(fn.params[0], ("%cond", "i1")),
-                        ops=(scf_if_op, ret_op),
+                        ops=(
+                            MlirOp(
+                                op_name="cf.cond_br",
+                                results=(),
+                                operands=("%cond",),
+                                attrs=(),
+                                successors=("^then", "^else"),
+                            ),
+                        ),
+                    ),
+                    MlirBlock(
+                        label="^then",
+                        args=(),
+                        ops=(
+                            then_op,
+                            MlirOp(
+                                op_name="cf.br",
+                                results=(),
+                                operands=("%q_then",),
+                                attrs=(),
+                                successors=("^merge",),
+                            ),
+                        ),
+                    ),
+                    MlirBlock(
+                        label="^else",
+                        args=(),
+                        ops=(
+                            else_op,
+                            MlirOp(
+                                op_name="cf.br",
+                                results=(),
+                                operands=("%q_else",),
+                                attrs=(),
+                                successors=("^merge",),
+                            ),
+                        ),
+                    ),
+                    MlirBlock(
+                        label="^merge",
+                        args=(("%q_sel", q_in_ty),),
+                        ops=(
+                            MlirOp(
+                                op_name="func.return", results=(), operands=("%q_sel",), attrs=()
+                            ),
+                        ),
                     ),
                 )
             ),
         )
-        return replace(base_mod, functions=(scf_fn,))
+        return replace(base_mod, functions=(diamond_fn,))
 
-    assert verify_parsed(_scf_tail_mod(5.34e-6)).passed
-    res_stale_rate = verify_parsed(_scf_tail_mod(3.126e-7))
+    assert verify_parsed(_diamond_tail_mod(5.34e-6)).passed
+    res_stale_rate = verify_parsed(_diamond_tail_mod(3.126e-7))
     assert not res_stale_rate.passed
     assert ErrorCode.V6_SUFFIX_NON_MONOTONE in {d.code for d in res_stale_rate.diagnostics}
 
-    # Explicit assertion that top-level and scf.if-nested ops share identical r_cyc_resid rate:
+    # Explicit assertion that top-level and diamond-branch ops share identical r_cyc_resid rate:
     top_fn_ok = MlirFunc(
         sym_name="b3_top",
         params=(fn.params[0],),
@@ -1448,7 +1531,7 @@ def test_f3_f4_f5_f6_dead_non_dom_nested_shadow_digest_cache_and_typeerror(
     assert rc_f6 == 2
 
 
-def test_n2_n3_n4_structural_suppression_and_scf_yield_enforcement() -> None:
+def test_n2_n3_n4_structural_suppression_and_closed_allowlist_enforcement() -> None:
     from qt_ltc.core import LtcError
 
     base_text = VALID_MLIR.read_text(encoding="utf-8")
@@ -1515,7 +1598,7 @@ def test_n2_n3_n4_structural_suppression_and_scf_yield_enforcement() -> None:
     assert not res_n3.passed
     assert {d.code for d in res_n3.diagnostics} == {ErrorCode.LTC_DUPLICATE_SSA}
 
-    # N4 (parser): scf.if region terminating with func.return is rejected at parse time
+    # Track B1 (parser): textual scf.if is rejected at parse time with QIR_UNLOWERABLE_OP
     bad_scf_mlir = (
         base_text.split("  func.func @distributed_t_gadget_tail")[0]
         + """  func.func @bad_scf_ret(%q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">, %c : i1) -> !ltc.lqubit<family="rotated_surface", d=9, orient="xz"> {
@@ -1531,9 +1614,10 @@ def test_n2_n3_n4_structural_suppression_and_scf_yield_enforcement() -> None:
     )
     with pytest.raises(LtcError) as exc_scf_parse:
         parse_mlir(bad_scf_mlir)
-    assert exc_scf_parse.value.diagnostic.code == ErrorCode.LTC_CFG_MALFORMED
+    assert exc_scf_parse.value.diagnostic.code == ErrorCode.QIR_UNLOWERABLE_OP
+    assert "--convert-scf-to-cf" in exc_scf_parse.value.diagnostic.message
 
-    # N4 (CFG validator AST): scf.* nested region terminating with func.return -> LTC_CFG_MALFORMED
+    # N4 (AST closed allowlist): unsupported scf.for carrying nested region -> QIR_UNLOWERABLE_OP
     bad_scf_ast_op = MlirOp(
         op_name="scf.for",
         results=(),
@@ -1582,7 +1666,13 @@ def test_n2_n3_n4_structural_suppression_and_scf_yield_enforcement() -> None:
     )
     res_n4_ast = verify_parsed(replace(base_mod, functions=(bad_scf_ast_fn,)))
     assert not res_n4_ast.passed
-    assert ErrorCode.LTC_CFG_MALFORMED in {d.code for d in res_n4_ast.diagnostics}
+    assert {d.code for d in res_n4_ast.diagnostics} == {ErrorCode.QIR_UNLOWERABLE_OP}
+    assert any(
+        "ltc v1.0" in d.message
+        and "--convert-scf-to-cf" in d.message
+        and "qt-ltc verify" in d.message
+        for d in res_n4_ast.diagnostics
+    )
 
 
 def test_f1_scoped_suppression_preserves_independent_v6_and_v9_checks() -> None:
@@ -1740,21 +1830,22 @@ def test_f1_scoped_suppression_preserves_independent_v6_and_v9_checks() -> None:
     }
 
 
-def test_f2_f3_scf_yield_typing_and_empty_or_generic_scf_if_parsing() -> None:
+def test_closed_allowlist_rejects_scf_siblings_custom_ops_and_regions() -> None:
     from qt_ltc.core import LtcError
 
     base_text = VALID_MLIR.read_text(encoding="utf-8")
     base_mod = parse_mlir(base_text)
     fn = base_mod.functions[0]
+    blk = fn.body.blocks[0]
     q_ty = fn.params[0][1]
 
-    def _scf_fn(
+    def _scf_if_fn(
         results: tuple[tuple[str, Any], ...],
         yield_operands: tuple[str, ...],
         ret_operand: str,
     ) -> MlirFunc:
         return MlirFunc(
-            sym_name="scf_yield_test",
+            sym_name="scf_if_test",
             params=(fn.params[0], ("%c", "i1")),
             result_types=(q_ty,),
             body=MlirRegion(
@@ -1814,37 +1905,103 @@ def test_f2_f3_scf_yield_typing_and_empty_or_generic_scf_if_parsing() -> None:
             ),
         )
 
-    # F2 positive: matching arity and type passes
+    # AST scf.if rejected solely by closed allowlist with deterministic ltc v1.0 CLI guidance
     res_ok = verify_parsed(
-        replace(base_mod, functions=(_scf_fn((("%out", q_ty),), (fn.params[0][0],), "%out"),))
-    )
-    assert res_ok.passed, f"Unexpected diagnostics: {res_ok.diagnostics}"
-
-    # F2 negative: yielding 2 values for 1 scf.if result -> LTC_OP_ARITY_MISMATCH
-    res_two = verify_parsed(
         replace(
             base_mod,
-            functions=(_scf_fn((("%out", q_ty),), (fn.params[0][0], fn.params[0][0]), "%out"),),
+            functions=(_scf_if_fn((("%out", q_ty),), (fn.params[0][0],), "%out"),),
         )
     )
-    assert not res_two.passed
-    assert ErrorCode.LTC_OP_ARITY_MISMATCH in {d.code for d in res_two.diagnostics}
+    assert not res_ok.passed
+    assert {d.code for d in res_ok.diagnostics} == {ErrorCode.QIR_UNLOWERABLE_OP}
+    assert len(res_ok.diagnostics) == 1
+    scf_msg = res_ok.diagnostics[0].message
+    assert "ltc v1.0" in scf_msg
+    assert "--convert-scf-to-cf" in scf_msg
+    assert "qt-ltc verify" in scf_msg
+    assert "v0.1" not in scf_msg
+    assert "ltc-verify" not in scf_msg
 
-    # F2 negative: void scf.if yielding 1 value -> LTC_OP_ARITY_MISMATCH
-    res_void = verify_parsed(
-        replace(base_mod, functions=(_scf_fn((), (fn.params[0][0],), fn.params[0][0]),))
+    # AST unsupported siblings and arbitrary custom op all fail with QIR_UNLOWERABLE_OP
+    nested_return_op = MlirOp(
+        op_name="scf.for",
+        results=(),
+        operands=(),
+        attrs=(),
+        regions=(
+            MlirRegion(
+                blocks=(
+                    MlirBlock(
+                        label="^body",
+                        args=(),
+                        ops=(
+                            MlirOp(
+                                op_name="func.return",
+                                results=(),
+                                operands=(fn.params[0][0],),
+                                attrs=(),
+                            ),
+                        ),
+                    ),
+                )
+            ),
+        ),
     )
-    assert not res_void.passed
-    assert ErrorCode.LTC_OP_ARITY_MISMATCH in {d.code for d in res_void.diagnostics}
+    ast_bad_ops = [
+        ("scf.for", nested_return_op, True),
+        ("scf.while", MlirOp(op_name="scf.while", results=(), operands=(), attrs=()), True),
+        (
+            "scf.yield",
+            MlirOp(
+                op_name="scf.yield",
+                results=(),
+                operands=(fn.params[0][0],),
+                attrs=(),
+            ),
+            True,
+        ),
+        ("foo.bar", MlirOp(op_name="foo.bar", results=(), operands=(), attrs=()), False),
+    ]
+    for op_name, bad_op, expects_scf_guidance in ast_bad_ops:
+        bad_fn = replace(
+            fn,
+            body=MlirRegion(blocks=(replace(blk, ops=(*blk.ops[:-1], bad_op, blk.ops[-1])),)),
+        )
+        res_bad = verify_parsed(replace(base_mod, functions=(bad_fn,)))
+        assert not res_bad.passed, op_name
+        assert {d.code for d in res_bad.diagnostics} == {ErrorCode.QIR_UNLOWERABLE_OP}
+        msg = res_bad.diagnostics[0].message
+        assert "ltc v1.0" in msg
+        if expects_scf_guidance:
+            assert "--convert-scf-to-cf" in msg
+            assert "qt-ltc verify" in msg
+        else:
+            assert "closed ltc v1.0 MLIR op allowlist" in msg
+            assert "directly lowerable to QIR" in msg
+        assert "v0.1" not in msg
+        assert "ltc-verify" not in msg
 
-    # F2 negative: yielding i1 for lqubit result -> LTC_OP_TYPE_MISMATCH
-    res_ty = verify_parsed(
-        replace(base_mod, functions=(_scf_fn((("%out", q_ty),), ("%c",), "%out"),))
+    # Region-carrying allowlisted op rejected instead of silently skipping nested-region checks
+    nested_empty = MlirRegion(blocks=(MlirBlock(label="^nested", args=(), ops=()),))
+    region_op = replace(blk.ops[1], regions=(nested_empty,))
+    region_mod = replace(
+        base_mod,
+        functions=(
+            replace(
+                fn,
+                body=MlirRegion(blocks=(replace(blk, ops=(blk.ops[0], region_op, *blk.ops[2:])),)),
+            ),
+        ),
     )
-    assert not res_ty.passed
-    assert ErrorCode.LTC_OP_TYPE_MISMATCH in {d.code for d in res_ty.diagnostics}
+    res_region = verify_parsed(region_mod)
+    assert not res_region.passed
+    assert {d.code for d in res_region.diagnostics} == {ErrorCode.QIR_UNLOWERABLE_OP}
+    assert len(res_region.diagnostics) == 1
+    region_msg = res_region.diagnostics[0].message
+    assert "Region-carrying MLIR op 'ltc.patch_rotate'" in region_msg
+    assert "ltc v1.0" in region_msg
 
-    # F3 negative: empty scf.if region rejected at parse time with LTC_CFG_MALFORMED
+    # Parser negatives: empty pretty scf.if rejected at parse time with QIR_UNLOWERABLE_OP
     header = base_text.split("  func.func @distributed_t_gadget_tail")[0]
     empty_scf_mlir = (
         header
@@ -1860,9 +2017,12 @@ def test_f2_f3_scf_yield_typing_and_empty_or_generic_scf_if_parsing() -> None:
     )
     with pytest.raises(LtcError) as exc_empty_scf:
         parse_mlir(empty_scf_mlir)
-    assert exc_empty_scf.value.diagnostic.code == ErrorCode.LTC_CFG_MALFORMED
+    assert exc_empty_scf.value.diagnostic.code == ErrorCode.QIR_UNLOWERABLE_OP
+    assert "--convert-scf-to-cf" in exc_empty_scf.value.diagnostic.message
+    assert "qt-ltc verify" in exc_empty_scf.value.diagnostic.message
+    assert "ltc-verify" not in exc_empty_scf.value.diagnostic.message
 
-    # F3 negative: generic-form "scf.if" ending with func.return rejected at parse time
+    # Parser negatives: generic-form "scf.if" rejected at parse time with QIR_UNLOWERABLE_OP
     generic_bad_scf = (
         header
         + """  func.func @generic_bad_scf(%q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">, %c : i1) -> !ltc.lqubit<family="rotated_surface", d=9, orient="xz"> {
@@ -1878,4 +2038,841 @@ def test_f2_f3_scf_yield_typing_and_empty_or_generic_scf_if_parsing() -> None:
     )
     with pytest.raises(LtcError) as exc_gen_scf:
         parse_mlir(generic_bad_scf)
-    assert exc_gen_scf.value.diagnostic.code == ErrorCode.LTC_CFG_MALFORMED
+    assert exc_gen_scf.value.diagnostic.code == ErrorCode.QIR_UNLOWERABLE_OP
+    assert "--convert-scf-to-cf" in exc_gen_scf.value.diagnostic.message
+    assert "qt-ltc verify" in exc_gen_scf.value.diagnostic.message
+
+    # Parser negative: standalone scf.yield rejected upfront with QIR_UNLOWERABLE_OP
+    standalone_yield = (
+        header
+        + """  func.func @standalone_yield(%q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">) -> !ltc.lqubit<family="rotated_surface", d=9, orient="xz"> {
+    scf.yield %q : !ltc.lqubit<family="rotated_surface", d=9, orient="xz">
+  }
+}
+"""
+    )
+    with pytest.raises(LtcError) as exc_yield:
+        parse_mlir(standalone_yield)
+    assert exc_yield.value.diagnostic.code == ErrorCode.QIR_UNLOWERABLE_OP
+    assert "--convert-scf-to-cf" in exc_yield.value.diagnostic.message
+    assert "qt-ltc verify" in exc_yield.value.diagnostic.message
+
+
+def test_c1_lowerability_multi_result_and_branch_arg_parity() -> None:
+    base_mod = parse_mlir(VALID_MLIR.read_text(encoding="utf-8"))
+    fn = base_mod.functions[0]
+    blk = fn.body.blocks[0]
+    q_ty = fn.params[0][1]
+    q412_ty = fn.params[1][1]
+
+    def _mod_with(func: MlirFunc) -> Any:
+        return replace(base_mod, functions=(func,))
+
+    fac_ty = fn.params[2][1]
+    batch_ty = fn.params[3][1]
+
+    def _branch_arg_fn(sym_name: str, arg_name: str, arg_ty: Any) -> MlirFunc:
+        return MlirFunc(
+            sym_name=sym_name,
+            params=((arg_name, arg_ty),),
+            result_types=(q_ty,),
+            body=MlirRegion(
+                blocks=(
+                    MlirBlock(
+                        label="^entry",
+                        args=((arg_name, arg_ty),),
+                        ops=(
+                            MlirOp(
+                                op_name="cf.br",
+                                results=(),
+                                operands=(arg_name,),
+                                attrs=(),
+                                successors=("^next",),
+                            ),
+                        ),
+                    ),
+                    MlirBlock(
+                        label="^next",
+                        args=(("%q_arg", q_ty),),
+                        ops=(
+                            MlirOp(
+                                op_name="func.return",
+                                results=(),
+                                operands=("%q_arg",),
+                                attrs=(),
+                            ),
+                        ),
+                    ),
+                )
+            ),
+        )
+
+    # Positive boundary: exact MLIR type match (rotated_surface lqubit -> rotated_surface lqubit).
+    res_same_ty_ok = verify_parsed(_mod_with(_branch_arg_fn("branch_same_ty_ok", "%q", q_ty)))
+    assert res_same_ty_ok.passed, f"Unexpected diagnostics: {res_same_ty_ok.diagnostics}"
+
+    # Exact MLIR type equality: factory_slot / seam_batch / cross-family lqubit -> lqubit rejected.
+    for bad_name, bad_ty in (
+        ("factory_slot", fac_ty),
+        ("seam_batch", batch_ty),
+        ("q412", q412_ty),
+    ):
+        res_bad = verify_parsed(
+            _mod_with(_branch_arg_fn(f"branch_{bad_name}_bad", f"%{bad_name}", bad_ty))
+        )
+        assert not res_bad.passed, bad_name
+        assert {d.code for d in res_bad.diagnostics} == {ErrorCode.LTC_OP_TYPE_MISMATCH}, bad_name
+
+    # Multi-result function (>1) -> QIR_PROHIBITED_TYPE
+    multi_return = MlirOp(
+        op_name="func.return",
+        results=(),
+        operands=(blk.ops[4].results[0][0], blk.ops[3].results[1][0]),
+        attrs=(),
+    )
+    multi_fn = replace(
+        fn,
+        result_types=(q_ty, "i1"),
+        body=MlirRegion(blocks=(replace(blk, ops=(*blk.ops[:-1], multi_return)),)),
+    )
+    res_multi = verify_parsed(_mod_with(multi_fn))
+    assert not res_multi.passed
+    assert {d.code for d in res_multi.diagnostics} == {ErrorCode.QIR_PROHIBITED_TYPE}
+
+    # cf.br branch arg count mismatch -> LTC_OP_ARITY_MISMATCH
+    target_blk = MlirBlock(
+        label="^next",
+        args=(("%q_arg", q_ty),),
+        ops=(
+            MlirOp(
+                op_name="func.return",
+                results=(),
+                operands=("%q_arg",),
+                attrs=(),
+            ),
+        ),
+    )
+    branch_arity_bad = MlirFunc(
+        sym_name="branch_arity_bad",
+        params=(),
+        result_types=(q_ty,),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(),
+                    ops=(
+                        MlirOp(
+                            op_name="cf.br",
+                            results=(),
+                            operands=(),
+                            attrs=(),
+                            successors=("^next",),
+                        ),
+                    ),
+                ),
+                target_blk,
+            )
+        ),
+    )
+    res_br_arity = verify_parsed(_mod_with(branch_arity_bad))
+    assert not res_br_arity.passed
+    assert {d.code for d in res_br_arity.diagnostics} == {ErrorCode.LTC_OP_ARITY_MISMATCH}
+
+    # cf.br branch arg exact-MLIR-type mismatch -> LTC_OP_TYPE_MISMATCH
+    branch_type_bad = MlirFunc(
+        sym_name="branch_type_bad",
+        params=(("%q", q_ty), ("%c", "i1")),
+        result_types=(q_ty,),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(("%q", q_ty), ("%c", "i1")),
+                    ops=(
+                        MlirOp(
+                            op_name="cf.br",
+                            results=(),
+                            operands=("%c",),
+                            attrs=(),
+                            successors=("^next",),
+                        ),
+                    ),
+                ),
+                target_blk,
+            )
+        ),
+    )
+    res_br_type = verify_parsed(_mod_with(branch_type_bad))
+    assert not res_br_type.passed
+    assert {d.code for d in res_br_type.diagnostics} == {ErrorCode.LTC_OP_TYPE_MISMATCH}
+
+    # cf.cond_br to same destination with differing branch args -> QIR_UNLOWERABLE_OP
+    def _same_dest_mod(sym_name: str, operands: tuple[str, ...]) -> Any:
+        same_dest_fn = MlirFunc(
+            sym_name=sym_name,
+            params=(("%q1", q_ty), ("%q2", q_ty), ("%c", "i1")),
+            result_types=(q_ty,),
+            body=MlirRegion(
+                blocks=(
+                    MlirBlock(
+                        label="^entry",
+                        args=(("%q1", q_ty), ("%q2", q_ty), ("%c", "i1")),
+                        ops=(
+                            MlirOp(
+                                op_name="cf.cond_br",
+                                results=(),
+                                operands=operands,
+                                attrs=(("operand_segment_sizes", (1, 1, 1)),),
+                                successors=("^m", "^m"),
+                            ),
+                        ),
+                    ),
+                    MlirBlock(
+                        label="^m",
+                        args=(("%q_sel", q_ty),),
+                        ops=(
+                            MlirOp(
+                                op_name="func.return",
+                                results=(),
+                                operands=("%q_sel",),
+                                attrs=(),
+                            ),
+                        ),
+                    ),
+                )
+            ),
+        )
+        return _mod_with(same_dest_fn)
+
+    res_same_dest_bad = verify_parsed(_same_dest_mod("same_dest_bad", ("%c", "%q1", "%q2")))
+    assert not res_same_dest_bad.passed
+    assert {d.code for d in res_same_dest_bad.diagnostics} == {ErrorCode.QIR_UNLOWERABLE_OP}
+
+    # Positive boundary: same destination with identical branch args is lowerable
+    res_same_dest_ok = verify_parsed(_same_dest_mod("same_dest_ok", ("%c", "%q1", "%q1")))
+    assert res_same_dest_ok.passed, f"Unexpected diagnostics: {res_same_dest_ok.diagnostics}"
+
+
+def test_c1_branch_cond_segment_entry_block_and_shape_parity() -> None:
+    base_mod = parse_mlir(VALID_MLIR.read_text(encoding="utf-8"))
+    fn = base_mod.functions[0]
+    q_ty = fn.params[0][1]
+
+    def _mod_with(func: MlirFunc) -> Any:
+        return replace(base_mod, functions=(func,))
+
+    def _void_ret_block(label: str) -> MlirBlock:
+        return MlirBlock(
+            label=label,
+            args=(),
+            ops=(MlirOp(op_name="func.return", results=(), operands=(), attrs=()),),
+        )
+
+    # cf.cond_br condition must be i1 -> LTC_OP_TYPE_MISMATCH
+    cond_i32_fn = MlirFunc(
+        sym_name="cond_i32",
+        params=(("%c", "i32"),),
+        result_types=(),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(("%c", "i32"),),
+                    ops=(
+                        MlirOp(
+                            op_name="cf.cond_br",
+                            results=(),
+                            operands=("%c",),
+                            attrs=(),
+                            successors=("^t", "^f"),
+                        ),
+                    ),
+                ),
+                _void_ret_block("^t"),
+                _void_ret_block("^f"),
+            )
+        ),
+    )
+    res_cond_ty = verify_parsed(_mod_with(cond_i32_fn))
+    assert not res_cond_ty.passed
+    assert {d.code for d in res_cond_ty.diagnostics} == {ErrorCode.LTC_OP_TYPE_MISMATCH}
+
+    # cf.cond_br with branch operands requires operand_segment_sizes -> LTC_OP_ARITY_MISMATCH
+    cond_missing_seg_fn = MlirFunc(
+        sym_name="cond_missing_seg",
+        params=(("%q", q_ty), ("%c", "i1")),
+        result_types=(q_ty,),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(("%q", q_ty), ("%c", "i1")),
+                    ops=(
+                        MlirOp(
+                            op_name="cf.cond_br",
+                            results=(),
+                            operands=("%c", "%q"),
+                            attrs=(),
+                            successors=("^m", "^f"),
+                        ),
+                    ),
+                ),
+                MlirBlock(
+                    label="^m",
+                    args=(("%qm", q_ty),),
+                    ops=(
+                        MlirOp(
+                            op_name="func.return",
+                            results=(),
+                            operands=("%qm",),
+                            attrs=(),
+                        ),
+                    ),
+                ),
+                MlirBlock(
+                    label="^f",
+                    args=(("%qf", q_ty),),
+                    ops=(
+                        MlirOp(
+                            op_name="func.return",
+                            results=(),
+                            operands=("%qf",),
+                            attrs=(),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    )
+    res_missing_seg = verify_parsed(_mod_with(cond_missing_seg_fn))
+    assert not res_missing_seg.passed
+    assert {d.code for d in res_missing_seg.diagnostics} == {ErrorCode.LTC_OP_ARITY_MISMATCH}
+
+    # Malformed operand_segment_sizes tuple shape -> PARSE_MLIR_SYNTAX
+    cond_bad_seg_shape_fn = MlirFunc(
+        sym_name="cond_bad_seg_shape",
+        params=(("%c", "i1"),),
+        result_types=(),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(("%c", "i1"),),
+                    ops=(
+                        MlirOp(
+                            op_name="cf.cond_br",
+                            results=(),
+                            operands=("%c",),
+                            attrs=(("operand_segment_sizes", (1, 0)),),
+                            successors=("^t", "^f"),
+                        ),
+                    ),
+                ),
+                _void_ret_block("^t"),
+                _void_ret_block("^f"),
+            )
+        ),
+    )
+    res_seg_shape = verify_parsed(_mod_with(cond_bad_seg_shape_fn))
+    assert not res_seg_shape.passed
+    assert {d.code for d in res_seg_shape.diagnostics} == {ErrorCode.PARSE_MLIR_SYNTAX}
+
+    # operand_segment_sizes count mismatch -> LTC_OP_ARITY_MISMATCH
+    cond_seg_mismatch_fn = MlirFunc(
+        sym_name="cond_seg_mismatch",
+        params=(("%q", q_ty), ("%c", "i1")),
+        result_types=(),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(("%q", q_ty), ("%c", "i1")),
+                    ops=(
+                        MlirOp(
+                            op_name="cf.cond_br",
+                            results=(),
+                            operands=("%c", "%q"),
+                            attrs=(("operand_segment_sizes", (1, 0, 0)),),
+                            successors=("^t", "^f"),
+                        ),
+                    ),
+                ),
+                _void_ret_block("^t"),
+                _void_ret_block("^f"),
+            )
+        ),
+    )
+    res_seg_count = verify_parsed(_mod_with(cond_seg_mismatch_fn))
+    assert not res_seg_count.passed
+    assert {d.code for d in res_seg_count.diagnostics} == {ErrorCode.LTC_OP_ARITY_MISMATCH}
+
+    # cf.br must have exactly 1 successor -> PARSE_MLIR_SYNTAX
+    br_no_succ_fn = MlirFunc(
+        sym_name="br_no_succ",
+        params=(),
+        result_types=(),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(),
+                    ops=(
+                        MlirOp(
+                            op_name="cf.br",
+                            results=(),
+                            operands=(),
+                            attrs=(),
+                            successors=(),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    )
+    res_br_shape = verify_parsed(_mod_with(br_no_succ_fn))
+    assert not res_br_shape.passed
+    assert {d.code for d in res_br_shape.diagnostics} == {ErrorCode.PARSE_MLIR_SYNTAX}
+
+    # cf.cond_br must have exactly 2 successors -> PARSE_MLIR_SYNTAX
+    cond_one_succ_fn = MlirFunc(
+        sym_name="cond_one_succ",
+        params=(("%c", "i1"),),
+        result_types=(),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(("%c", "i1"),),
+                    ops=(
+                        MlirOp(
+                            op_name="cf.cond_br",
+                            results=(),
+                            operands=("%c",),
+                            attrs=(),
+                            successors=("^t",),
+                        ),
+                    ),
+                ),
+                _void_ret_block("^t"),
+            )
+        ),
+    )
+    res_cond_shape = verify_parsed(_mod_with(cond_one_succ_fn))
+    assert not res_cond_shape.passed
+    assert {d.code for d in res_cond_shape.diagnostics} == {ErrorCode.PARSE_MLIR_SYNTAX}
+
+    # Branch to entry block produces invalid LLVM IR -> QIR_UNLOWERABLE_OP
+    branch_to_entry_fn = MlirFunc(
+        sym_name="branch_to_entry",
+        params=(),
+        result_types=(),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(),
+                    ops=(
+                        MlirOp(
+                            op_name="cf.br",
+                            results=(),
+                            operands=(),
+                            attrs=(),
+                            successors=("^entry",),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    )
+    res_to_entry = verify_parsed(_mod_with(branch_to_entry_fn))
+    assert not res_to_entry.passed
+    assert {d.code for d in res_to_entry.diagnostics} == {ErrorCode.QIR_UNLOWERABLE_OP}
+
+    # Entry block arg count mismatch -> LTC_OP_ARITY_MISMATCH
+    entry_arg_count_fn = MlirFunc(
+        sym_name="entry_arg_count",
+        params=(),
+        result_types=(q_ty,),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(("%qx", q_ty),),
+                    ops=(
+                        MlirOp(
+                            op_name="func.return",
+                            results=(),
+                            operands=("%qx",),
+                            attrs=(),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    )
+    res_entry_count = verify_parsed(_mod_with(entry_arg_count_fn))
+    assert not res_entry_count.passed
+    assert {d.code for d in res_entry_count.diagnostics} == {ErrorCode.LTC_OP_ARITY_MISMATCH}
+
+    # Entry block arg type mismatch -> LTC_OP_TYPE_MISMATCH
+    q412_ty = fn.params[1][1]
+    entry_arg_type_fn = MlirFunc(
+        sym_name="entry_arg_type",
+        params=(("%q", q412_ty),),
+        result_types=(q_ty,),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(("%q", q_ty),),
+                    ops=(
+                        MlirOp(
+                            op_name="func.return",
+                            results=(),
+                            operands=("%q",),
+                            attrs=(),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    )
+    res_entry_type = verify_parsed(_mod_with(entry_arg_type_fn))
+    assert not res_entry_type.passed
+    assert {d.code for d in res_entry_type.diagnostics} == {ErrorCode.LTC_OP_TYPE_MISMATCH}
+
+    # Positive boundary: entry block with no explicit args falls back to function params
+    entry_fallback_fn = MlirFunc(
+        sym_name="entry_fallback",
+        params=(("%q", q_ty),),
+        result_types=(q_ty,),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(),
+                    ops=(
+                        MlirOp(
+                            op_name="func.return",
+                            results=(),
+                            operands=("%q",),
+                            attrs=(),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    )
+    res_entry_fallback = verify_parsed(_mod_with(entry_fallback_fn))
+    assert res_entry_fallback.passed, f"Unexpected diagnostics: {res_entry_fallback.diagnostics}"
+
+    # Duplicate function symbol names cannot lower to LLVM -> QIR_UNLOWERABLE_OP
+    dup_void_fn = MlirFunc(
+        sym_name="dup_symbol",
+        params=(),
+        result_types=(),
+        body=MlirRegion(blocks=(_void_ret_block("^entry"),)),
+    )
+    res_dup_sym = verify_parsed(replace(base_mod, functions=(dup_void_fn, dup_void_fn)))
+    assert not res_dup_sym.passed
+    assert {d.code for d in res_dup_sym.diagnostics} == {ErrorCode.QIR_UNLOWERABLE_OP}
+
+
+def test_c1_required_attrs_and_switch_destination_parity() -> None:
+    base_mod = parse_mlir(VALID_MLIR.read_text(encoding="utf-8"))
+    fn = base_mod.functions[0]
+    blk = fn.body.blocks[0]
+    q_ty = fn.params[0][1]
+
+    patch_attrs: tuple[tuple[str, Any], ...] = (
+        ("branch_class", "pauli_deferred"),
+        ("component_id", 0),
+        ("eps_suffix", 5.34e-6),
+        ("error_cost", 2.1e-7),
+        ("latency_cyc", 27),
+    )
+
+    def _patch_mod(attrs: tuple[tuple[str, Any], ...]) -> Any:
+        patch_fn = MlirFunc(
+            sym_name="patch_attr_test",
+            params=(("%q", q_ty),),
+            result_types=(q_ty,),
+            body=MlirRegion(
+                blocks=(
+                    MlirBlock(
+                        label="^entry",
+                        args=(("%q", q_ty),),
+                        ops=(
+                            MlirOp(
+                                op_name="ltc.patch_rotate",
+                                results=(("%q1", q_ty),),
+                                operands=("%q",),
+                                attrs=attrs,
+                            ),
+                            MlirOp(
+                                op_name="func.return",
+                                results=(),
+                                operands=("%q1",),
+                                attrs=(),
+                            ),
+                        ),
+                    ),
+                )
+            ),
+        )
+        return replace(base_mod, functions=(patch_fn,))
+
+    res_patch_ok = verify_parsed(_patch_mod(patch_attrs))
+    assert res_patch_ok.passed, f"Unexpected diagnostics: {res_patch_ok.diagnostics}"
+
+    # Missing/invalid required ltc.* attributes -> PARSE_MLIR_SYNTAX
+    for key in ("branch_class", "component_id", "eps_suffix", "error_cost", "latency_cyc"):
+        reduced_attrs = tuple(pair for pair in patch_attrs if pair[0] != key)
+        res_missing = verify_parsed(_patch_mod(reduced_attrs))
+        assert not res_missing.passed, key
+        assert ErrorCode.PARSE_MLIR_SYNTAX in {d.code for d in res_missing.diagnostics}, key
+
+    bool_latency_attrs = tuple(
+        (key, True) if key == "latency_cyc" else (key, val) for key, val in patch_attrs
+    )
+    res_bool = verify_parsed(_patch_mod(bool_latency_attrs))
+    assert not res_bool.passed
+    assert ErrorCode.PARSE_MLIR_SYNTAX in {d.code for d in res_bool.diagnostics}
+
+    # cond_clifford with clifford_sinkable requires max_sink_cyc
+    cond_op = blk.ops[4]
+    cond_no_sink = replace(
+        cond_op,
+        attrs=tuple((k, v) for k, v in cond_op.attrs if k != "max_sink_cyc"),
+    )
+    mod_cond_no_sink = replace(
+        base_mod,
+        functions=(
+            replace(
+                fn,
+                body=MlirRegion(
+                    blocks=(replace(blk, ops=(*blk.ops[:4], cond_no_sink, blk.ops[5])),)
+                ),
+            ),
+        ),
+    )
+    res_cond_no_sink = verify_parsed(mod_cond_no_sink)
+    assert not res_cond_no_sink.passed
+    assert {d.code for d in res_cond_no_sink.diagnostics} == {ErrorCode.PARSE_MLIR_SYNTAX}
+
+    # code_convert requires src_d/dst_d; remote_seam_merge requires seam_d
+    code_op = blk.ops[0]
+    for key in ("src_d", "dst_d"):
+        code_missing = replace(code_op, attrs=tuple((k, v) for k, v in code_op.attrs if k != key))
+        mod_code_missing = replace(
+            base_mod,
+            functions=(
+                replace(
+                    fn,
+                    body=MlirRegion(blocks=(replace(blk, ops=(code_missing, *blk.ops[1:])),)),
+                ),
+            ),
+        )
+        res_code_missing = verify_parsed(mod_code_missing)
+        assert not res_code_missing.passed, key
+        assert {d.code for d in res_code_missing.diagnostics} == {ErrorCode.PARSE_MLIR_SYNTAX}
+
+    merge_op = blk.ops[2]
+    merge_no_seam = replace(
+        merge_op, attrs=tuple((k, v) for k, v in merge_op.attrs if k != "seam_d")
+    )
+    mod_merge_no_seam = replace(
+        base_mod,
+        functions=(
+            replace(
+                fn,
+                body=MlirRegion(
+                    blocks=(replace(blk, ops=(*blk.ops[:2], merge_no_seam, *blk.ops[3:])),)
+                ),
+            ),
+        ),
+    )
+    res_merge_no_seam = verify_parsed(mod_merge_no_seam)
+    assert not res_merge_no_seam.passed
+    merge_codes = {d.code for d in res_merge_no_seam.diagnostics}
+    assert ErrorCode.PARSE_MLIR_SYNTAX in merge_codes
+    assert ErrorCode.V7_SEAM_BATCH_TOO_SMALL in merge_codes
+
+    # cf.switch destination block arguments are unsupported -> LTC_OP_ARITY_MISMATCH
+    def _void_ret_block(label: str, args: tuple[tuple[str, Any], ...] = ()) -> MlirBlock:
+        return MlirBlock(
+            label=label,
+            args=args,
+            ops=(MlirOp(op_name="func.return", results=(), operands=(), attrs=()),),
+        )
+
+    def _switch_mod(
+        selector_ty: Any,
+        attrs: tuple[tuple[str, Any], ...],
+        successors: tuple[str, ...],
+        dest_blocks: tuple[MlirBlock, ...],
+    ) -> Any:
+        sw_fn = MlirFunc(
+            sym_name="switch_check",
+            params=(("%k", selector_ty),),
+            result_types=(),
+            body=MlirRegion(
+                blocks=(
+                    MlirBlock(
+                        label="^entry",
+                        args=(("%k", selector_ty),),
+                        ops=(
+                            MlirOp(
+                                op_name="cf.switch",
+                                results=(),
+                                operands=("%k",),
+                                attrs=attrs,
+                                successors=successors,
+                            ),
+                        ),
+                    ),
+                    *dest_blocks,
+                )
+            ),
+        )
+        return replace(base_mod, functions=(sw_fn,))
+
+    res_sw_dest = verify_parsed(
+        _switch_mod(
+            "i32",
+            (("case_values", (0,)),),
+            ("^d", "^c"),
+            (_void_ret_block("^d", (("%qd", q_ty),)), _void_ret_block("^c")),
+        )
+    )
+    assert not res_sw_dest.passed
+    assert {d.code for d in res_sw_dest.diagnostics} == {ErrorCode.LTC_OP_ARITY_MISMATCH}
+
+    # cf.switch successor count mismatch -> LTC_OP_ARITY_MISMATCH
+    res_sw_count = verify_parsed(
+        _switch_mod(
+            "i32",
+            (("case_values", (0, 1)),),
+            ("^d", "^c"),
+            (_void_ret_block("^d"), _void_ret_block("^c")),
+        )
+    )
+    assert not res_sw_count.passed
+    assert {d.code for d in res_sw_count.diagnostics} == {ErrorCode.LTC_OP_ARITY_MISMATCH}
+
+    # Selector types that lower to non-LLVM-int (e.g. AST i8 -> f64) are rejected
+    res_sw_i8 = verify_parsed(
+        _switch_mod(
+            cast(Any, "i8"),
+            (("case_values", ()),),
+            ("^d",),
+            (_void_ret_block("^d"),),
+        )
+    )
+    assert not res_sw_i8.passed
+    assert {d.code for d in res_sw_i8.diagnostics} == {ErrorCode.LTC_OP_TYPE_MISMATCH}
+
+    # Positive boundaries: default-only switch and i1 switch with cases {0, 1}
+    res_sw_default_ok = verify_parsed(_switch_mod("i32", (), ("^d",), (_void_ret_block("^d"),)))
+    assert res_sw_default_ok.passed, f"Unexpected diagnostics: {res_sw_default_ok.diagnostics}"
+    res_sw_i1_ok = verify_parsed(
+        _switch_mod(
+            "i1",
+            (("case_values", (0, 1)),),
+            ("^d", "^c0", "^c1"),
+            (_void_ret_block("^d"), _void_ret_block("^c0"), _void_ret_block("^c1")),
+        )
+    )
+    assert res_sw_i1_ok.passed, f"Unexpected diagnostics: {res_sw_i1_ok.diagnostics}"
+
+
+def test_f1_prime_unsupported_ast_types_fail_closed_in_verifier() -> None:
+    base_mod = parse_mlir(VALID_MLIR.read_text(encoding="utf-8"))
+    bad_fn = MlirFunc(
+        sym_name="unsupported_i8_ast",
+        params=(("%q", cast(Any, "i8")),),
+        result_types=(cast(Any, "i8"),),
+        body=MlirRegion(
+            blocks=(
+                MlirBlock(
+                    label="^entry",
+                    args=(("%q", cast(Any, "i8")),),
+                    ops=(
+                        MlirOp(
+                            op_name="func.return",
+                            results=(),
+                            operands=("%q",),
+                            attrs=(),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    )
+    res = verify_parsed(replace(base_mod, functions=(bad_fn,)))
+    assert not res.passed
+    codes = [d.code for d in res.diagnostics]
+    assert codes
+    assert set(codes) == {ErrorCode.LTC_OP_TYPE_MISMATCH}
+    assert len(codes) == 3
+
+
+def test_f1_triple_quad_malformed_ast_type_fields_fail_closed() -> None:
+    from qt_ltc.core import LtcError
+    from qt_ltc.core.model import FactorySlotType, LqubitType, SeamBatchType
+    from qt_ltc.qir.emitter import emit_qir_from_mlir
+
+    base_mod = parse_mlir(VALID_MLIR.read_text(encoding="utf-8"))
+    malformed_types: tuple[tuple[str, Any], ...] = (
+        (
+            "bad_qubit",
+            LqubitType(family=cast(Any, "bogus"), d=-7, orient=cast(Any, "zz")),
+        ),
+        (
+            "bad_qubit_zero_d",
+            LqubitType(family="rotated_surface", d=0, orient="xz"),
+        ),
+        (
+            "bad_qubit_bool_d",
+            LqubitType(family="rotated_surface", d=True, orient="xz"),
+        ),
+        (
+            "bad_factory",
+            FactorySlotType(kind=cast(Any, "bogus"), phase=cast(Any, "bogus")),
+        ),
+        (
+            "bad_seam",
+            SeamBatchType(d_s=-1, mode=cast(Any, "bogus"), batch_size=0),
+        ),
+    )
+    for label, bad_ty in malformed_types:
+        bad_fn = MlirFunc(
+            sym_name=label,
+            params=(("%x", bad_ty),),
+            result_types=(bad_ty,),
+            body=MlirRegion(
+                blocks=(
+                    MlirBlock(
+                        label="^entry",
+                        args=(("%x", bad_ty),),
+                        ops=(
+                            MlirOp(
+                                op_name="func.return",
+                                results=(),
+                                operands=("%x",),
+                                attrs=(),
+                            ),
+                        ),
+                    ),
+                )
+            ),
+        )
+        mod = replace(base_mod, functions=(bad_fn,))
+        res = verify_parsed(mod)
+        assert not res.passed, label
+        assert {d.code for d in res.diagnostics} == {ErrorCode.LTC_OP_TYPE_MISMATCH}, label
+        with pytest.raises(LtcError) as exc_info:
+            emit_qir_from_mlir(mod)
+        assert exc_info.value.diagnostic.code == ErrorCode.LTC_OP_TYPE_MISMATCH, label
+        assert exc_info.value.diagnostic.invariant == "TYPING", label

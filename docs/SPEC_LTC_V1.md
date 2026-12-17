@@ -13,7 +13,7 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, and **MAY** are 
 
 Enforcement across the `ltc` v1.0 toolchain is partitioned into three strict boundaries:
 
-1. **IR Verifier (`ltc-verify`, Invariants `V1`–`V10c`):** Proves deterministic structural, typing, arithmetic, and cryptographic consistency of MLIR, lowered QIR, and witness artifacts. The verifier **MUST NOT** claim to prove stochastic stall avoidance.
+1. **IR Verifier (`qt-ltc verify`, Invariants `V1`–`V10c`):** Proves deterministic structural, typing, arithmetic, and cryptographic consistency of MLIR, lowered QIR, and witness artifacts. The verifier **MUST NOT** claim to prove stochastic stall avoidance.
 2. **Admission Gate (`qt-ltc admit`):** Executes the three-pass static analyser over a host-side hardware catalog (`profile_catalog[d]`), evaluates deterministic and stochastic stall checks (`gamma_timeout` or `gamma_stall`), selects the optimal `(d, pool)` candidate under a non-monotonic objective, and emits an auditable witness bundle.
 3. **Runtime Supervisor:** Validates `profile_hash` and witness bindings at job admission and every calibration epoch transition, enforces causal Tier 1–4 fault escalation, runs physical-cycle epoch write fences, and manages asynchronous `direct -> distill -> discard` entanglement pools.
 
@@ -209,7 +209,8 @@ Because $p_{\text{cyc}}$ decreases exponentially in $d$ while $T_{\text{prog\_cy
   The static verifier computes the component residual cycle hazard rate directly as:
   $$r_{\text{cyc,resid}} = \text{active\_patches} \cdot \text{template\_lut}[\text{resid\_tmpl\_id}].p_{\text{cyc}}$$
   and cross-checks it against `witness.selected.stall_verdict.r_cyc_resid_wc` (`<= 1e-15`).
-- **Function-Wide Unique SSA Namespace:** Every `func.func` enforces a single flat SSA namespace across all parameters, block arguments, operation results, and nested regions (`scf.if`); redefining or shadowing an SSA name anywhere within the same function is prohibited (`LTC_DUPLICATE_SSA`).
+- **Function-Wide Unique SSA Namespace:** Every `func.func` enforces a single flat SSA namespace across all parameters, block arguments, operation results, and nested regions; redefining or shadowing an SSA name anywhere within the same function is prohibited (`LTC_DUPLICATE_SSA`).
+- **Closed MLIR Op Allowlist and CFG-Lowered Control Flow (v1.0):** Every `ltc` v1.0 MLIR module **MUST** contain only the closed allowlisted regionless operations: `ltc.code_convert`, `ltc.patch_rotate`, `ltc.remote_seam_merge`, `ltc.t_inject`, `ltc.cond_clifford`, and CFG terminators `func.return`, `cf.br`, `cf.cond_br`, `cf.switch`. Structured or region-carrying ops (`scf.if`, `scf.yield`, `scf.for`, `scf.while`), arbitrary custom ops, and regions on allowlisted ops are rejected at both parse time and verification time with `QIR_UNLOWERABLE_OP` (lower structured control flow with `--convert-scf-to-cf` prior to `qt-ltc verify`), ensuring every verified v1.0 MLIR module is directly lowerable to QIR.
 
 ### 6.3 Reference Verified IR Example
 
@@ -482,7 +483,7 @@ Two MLIR toolchains produce byte-identical pre-stamp digests if and only if they
 6. **Custom IEEE-754 Hex-Float Serializer:** Format every `f64` attribute as lowercase `0x` plus 16 IEEE-754 hex digits. *(Implementation note: standard `--mlir-print-op-generic` does not force hex floats; conformant toolchains **MUST** use a dedicated `ltc-canonical-print` serializer or `FloatAttr` post-processor.)*
 7. **Deterministic CFG RPO and Nested Region Walk:**
    - Within any region, traverse CFG blocks in DFS reverse post-order (RPO) using fixed outgoing edge order: `[true_dest, false_dest]` for conditional branches (`cf.cond_br`), `[default_dest, case_1, ...]` sorted by ascending signed case integer for switches (`cf.switch`), and operand declaration order for all other terminators. Number blocks `^bb0, ^bb1, ...`.
-   - For region-carrying ops (`scf.if`, `scf.for`, `scf.while`), traverse nested regions in MLIR's fixed region-index order (`0, 1, ...`), applying block RPO recursively inside each region.
+   - All accepted `ltc` v1.0 operations are regionless (see §6.2); region-carrying ops (`scf.if`, `scf.yield`, `scf.for`, `scf.while`, or any nested-region extension) are rejected with `QIR_UNLOWERABLE_OP`. Future region-carrying extensions **MUST** traverse nested regions in MLIR's fixed region-index order (`0, 1, ...`), applying block RPO recursively inside each region.
    - Assign SSA value names `%0, %1, ...` strictly in lexical preorder encounter order across the function-wide unique SSA namespace with all source name hints disabled.
 8. **Byte Encoding:** UTF-8, Unix LF (`\n`), zero comments, single trailing newline.
 
@@ -513,7 +514,7 @@ Every retained instruction projects to the 5-key JSON object `{"op", "args", "at
 | **Phi** | `phi` | `[]` | `{"ty": "<ty>", "in": [[pred_id, val], ...]}` (sorted asc by `pred_id`) | `"%k"` |
 | **CFG Terminators** | `br`, `br_cond`, `switch`, `ret` (`unreachable`, `freeze`, `invoke`, `landingpad`, `resume`, `indirectbr`, `callbr` **REJECTED**) | `[]` / `[cond]` / `[val]` / `[] or [val]` | `{"targets":[bb]}` / `{"targets":[t_bb, f_bb]}` / `{"ty":"<ty>","default":bb,"cases":[[int,bb],...]}` / `null` | `null` |
 
-`ltc` is `null` on non-`ltc` instructions and `{"branch": [...], "cyc": <int>, "suffix": <f64>, "comp": <int>}` on lowered `ltc` calls. Structured MLIR control-flow operations (`scf.if`, `scf.yield`) require CFG lowering (`cf.br`, `cf.cond_br`, `cf.switch`) prior to QIR emission; `cf.switch` case integers must be unique and losslessly representable in the selector bitwidth (`{0, 1}` for `i1`; `[-(2^(W-1)), 2^(W-1) - 1]` for `iW`).
+`ltc` is `null` on non-`ltc` instructions and `{"branch": [...], "cyc": <int>, "suffix": <f64>, "comp": <int>}` on lowered `ltc` calls. Every verified `ltc` v1.0 MLIR module contains only the closed regionless op allowlist (the five `ltc.*` ops plus CFG terminators `func.return`, `cf.br`, `cf.cond_br`, `cf.switch`), with structured `scf.*` and arbitrary custom or region-carrying ops rejected upfront (`QIR_UNLOWERABLE_OP`; lower structured control flow with `--convert-scf-to-cf` prior to `qt-ltc verify`), so every verified v1.0 MLIR module lowers directly to QIR; `cf.switch` case integers must be unique and losslessly representable in the selector bitwidth (`{0, 1}` for `i1`; `[-(2^(W-1)), 2^(W-1) - 1]` for `iW`).
 
 #### D. Call Attributes and Instruction Flags (Default-Deny)
 - **Call/Parameter Strip Allowlist (10 hints):** `signext`, `zeroext`, `noundef`, `nonnull`, `readonly`, `nocapture`, `nofree`, `nosync`, `willreturn`, `tail`. Stripping `signext`/`zeroext` assumes a single fixed QIR runtime ABI across `__quantum__ltc__*` entry points.
