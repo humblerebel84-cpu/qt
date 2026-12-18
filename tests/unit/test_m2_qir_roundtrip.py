@@ -1478,3 +1478,43 @@ def test_f1_prime_unsupported_ast_types_fail_closed_in_emitter() -> None:
     with pytest.raises(LtcError) as exc_info:
         emit_qir_from_mlir(mod)
     assert exc_info.value.diagnostic.code == ErrorCode.LTC_OP_TYPE_MISMATCH
+
+
+def test_m4a_r_b_emitter_rejects_overflow_nonfinite_and_invalid_attrs() -> None:
+    base_mod = parse_mlir(VALID_MLIR.read_text(encoding="utf-8"))
+    fn = base_mod.functions[0]
+    blk = fn.body.blocks[0]
+    target_op = blk.ops[1]
+
+    def emit_with_attr(key: str, value: object) -> LtcError:
+        new_attrs = tuple(
+            (attr_key, cast(Any, value) if attr_key == key else attr_val)
+            for attr_key, attr_val in target_op.attrs
+        )
+        ops = list(blk.ops)
+        ops[1] = replace(target_op, attrs=cast(Any, new_attrs))
+        new_block = replace(blk, ops=tuple(ops))
+        new_fn = replace(fn, body=MlirRegion(blocks=(new_block, *fn.body.blocks[1:])))
+        mod = replace(base_mod, functions=(new_fn, *base_mod.functions[1:]))
+        with pytest.raises(LtcError) as exc_info:
+            emit_qir_from_mlir(mod)
+        return exc_info.value
+
+    overflow_error = emit_with_attr("error_cost", 10**400)
+    assert overflow_error.diagnostic.code == ErrorCode.PARSE_MLIR_SYNTAX
+    assert overflow_error.diagnostic.invariant == "QIR_LOWER"
+
+    for bad_float in (float("nan"), float("inf"), float("-inf"), True, "1.0"):
+        exc = emit_with_attr("error_cost", bad_float)
+        assert exc.diagnostic.code == ErrorCode.PARSE_MLIR_SYNTAX, repr(bad_float)
+        assert exc.diagnostic.invariant == "QIR_LOWER"
+
+    for bad_suffix in (10**400, float("nan"), float("inf")):
+        exc_suffix = emit_with_attr("eps_suffix", bad_suffix)
+        assert exc_suffix.diagnostic.code == ErrorCode.PARSE_MLIR_SYNTAX, repr(bad_suffix)
+        assert exc_suffix.diagnostic.invariant == "QIR_LOWER"
+
+    for bad_int in (10**400, 2**31, -(2**31) - 1, True, 27.0, "27"):
+        exc_int = emit_with_attr("latency_cyc", bad_int)
+        assert exc_int.diagnostic.code == ErrorCode.PARSE_MLIR_SYNTAX, repr(bad_int)
+        assert exc_int.diagnostic.invariant == "QIR_LOWER"

@@ -184,9 +184,11 @@ Because $p_{\text{cyc}}$ decreases exponentially in $d$ while $T_{\text{prog\_cy
 
 | `mode` | Deterministic Check (`V9` + Admission) | Stochastic Admission Check |
 | :--- | :--- | :--- |
-| `"prefill"` | `admitted_pool >= K * B(d_s)` AND `last_merge_cyc + last_merge_seam_d <= T_expire_cyc` ($W_i = 0$) | None (purely deterministic) |
-| `"timeout"` | `gamma_timeout != none` AND `K * W_max_cyc * r_cyc_resid_wc <= eps_slack` | Admission gate checks `Pr[any_timeout > 0] <= gamma_timeout` |
+| `"prefill"` | `admitted_pool >= K * B(d_s)` AND `last_merge_cyc + last_merge_seam_d <= T_expire_cyc` ($W_i = 0$); `T_expire_cyc` requires `tau_se_ns > 0`, `tau_coh_us > 0`, `f0_nominal > 0.25`, `f_discard > 0.25`, all finite | None (purely deterministic) |
+| `"timeout"` | `gamma_timeout != none` AND `W_max_cyc != none` AND `W_max_cyc > 0` AND `K * W_max_cyc * r_cyc_resid_wc <= eps_slack` | Admission gate checks frozen v1.0 estimator `pr_any_timeout <= gamma_timeout`, with `pr_any_timeout = (12/35) * (7/200) ** (admitted_pool / (watermark_pairs * (d/9)**2))` for `admitted_pool > 0`, `watermark_pairs > 0`, `d > 0`; missing/degenerate context fails closed with a diagnostic |
 | `"correlated_queue_plugin"` | `gamma_stall != none` | Delegates `Pr[sum(r_i * W_i) > eps_slack] <= gamma_stall` to certified external plugin |
+
+Stall evaluation fails closed with structured diagnostics for malformed or missing context: omitted required context emits `V9_STALL_CONTEXT_MISSING`; wrong-typed, non-finite, or out-of-domain context emits `V9_STALL_CONTEXT_INVALID`. Deterministic timeout hazard checks require finite `r_cyc_resid >= 0` and `eps_slack >= 0`; `W_max_cyc` must be a positive integer; `gamma_timeout` and `gamma_stall` must be finite and `> 0`. The stochastic timeout estimator requires explicit `profile` with integer `d > 0`, policy with integer `watermark_pairs > 0`, positive integer `admitted_pool`, and validates any explicit `pr_any_timeout` as a finite probability in `[0, 1]`. Plugin handler exceptions, incompatible signatures, or invalid return objects emit `STALL_PLUGIN_ERROR`.
 
 ---
 
@@ -440,7 +442,7 @@ call void @__quantum__ltc__cond_s(ptr %q0, i1 %m),
 | **V6** | **Suffix Freshness & Monotonicity** | `ltc.schedule_verified == true`; for every DAG edge $u \to v$, `eps_suffix[u] >= op_hazard(u, k_resid) + eps_suffix[v]`. |
 | **V7** | **Seam Batch & Orientation Typing** | `remote_seam_merge` patch operands share `(family, d, orient)`; `batch_size >= seam_d * (2 * seam_d - 1)` for `mode = "full_batch"`, or `batch_size >= 2 * seam_d - 1` for `mode = "refill"`. |
 | **V8** | **Logical Slot Linearity** | Each `!ltc.factory_slot` and `!ltc.seam_batch` SSA value has use-count $\le 1$. *(Note: Enforces single logical consumption; Tier-1 discard performs physical slot rotation behind the logical handle at runtime.)* |
-| **V9** | **Deterministic Stall Guard** | If `mode == "prefill"`: `admitted_pool >= K * B(d_s)` AND `last_merge_cyc + last_merge_seam_d <= T_expire_cyc`. If `mode == "timeout"`: `gamma_timeout != null/none` AND `K * W_max_cyc * r_cyc_resid_wc <= eps_slack`. If `mode == "correlated_queue_plugin"`: `gamma_stall != null/none`. |
+| **V9** | **Deterministic Stall Guard** | If `mode == "prefill"`: `admitted_pool >= K * B(d_s)` AND `last_merge_cyc + last_merge_seam_d <= T_expire_cyc` (with positive integer `tau_se_ns` and finite valid policy parameters). If `mode == "timeout"`: `gamma_timeout != null/none` AND `gamma_timeout` finite `> 0` AND `W_max_cyc` positive integer AND `r_cyc_resid_wc`/`eps_slack` finite with `>= 0` AND `K * W_max_cyc * r_cyc_resid_wc <= eps_slack`. If `mode == "correlated_queue_plugin"`: `gamma_stall != null/none` AND finite `> 0`. Missing/invalid context fails closed via `V9_STALL_CONTEXT_MISSING`/`V9_STALL_CONTEXT_INVALID` (or the mode-specific `V9_*_MISSING` codes). |
 | **V10a** | **Witness Self-Binding** | `admitted.witness_hash == sha256(jcs(witness \ {"witness_hash"}))` checked on `#ltc.admitted_contract.witness_hash` and `!qir.ltc.admitted[11]`. |
 | **V10b** | **Pre-Stamp IR & QIR Binding** | `witness.verified_ir_hash == sha256(mlir_generic_canonical_ssa_v1(ir, witness_hash=""))`. When `artifact_scope == "mlir_and_qir"`, `witness.verified_qir_hash == sha256(jcs(qir_ltc_projection_jcs_v1(qir, admitted[11]="")))`. |
 | **V10c** | **Field-by-Field Semantic Equality** | All 11 non-hash fields of `#ltc.admitted_contract` and `!qir.ltc.admitted[0..10]` **MUST** equal their paired fields in `witness.selected` (exact match for strings/ints; `abs(a - b) <= 1e-15` for floats). |
@@ -653,7 +655,7 @@ Step 5 (Stamp Outputs):    Insert witness_hash into witness JSON, #ltc.admitted_
     {"d": 9,  "pool": 200, "stage": "stall",    "status": "REJECT", "eps_wc": 0.0064, "pr_any_timeout": 0.012, "reason": "gamma_timeout_exceeded"},
     {"d": 9,  "pool": 400, "stage": "stall",    "status": "ADMIT_CANDIDATE", "eps_wc": 0.0064, "D_buf_cyc": 14, "pr_any_timeout": 0.00042},
     {"d": 11, "pool": 300, "stage": "stall",    "status": "REJECT", "eps_wc": 0.0071, "D_buf_cyc": 21, "reason": "gamma_timeout_exceeded"},
-    {"d": 11, "pool": 600, "stage": "stall",    "status": "ADMIT_CANDIDATE", "eps_wc": 0.0071, "D_buf_cyc": 21, "pr_any_timeout": 0.00038},
+    {"d": 11, "pool": 600, "stage": "stall",    "status": "ADMIT_CANDIDATE", "eps_wc": 0.0071, "D_buf_cyc": 21, "pr_any_timeout": 0.00040852326563812444},
     {"d": 13, "pool": 400, "stage": "envelope", "status": "REJECT", "D_buf_cyc": 34, "reason": "D_buf_exceeds_hw_max"},
     {"d": 13, "pool": 800, "stage": "envelope", "status": "REJECT", "D_buf_cyc": 34, "reason": "D_buf_exceeds_hw_max"}
   ],

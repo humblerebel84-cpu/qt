@@ -211,6 +211,17 @@ class _LlvmParser:
             location=f"line {t.line}, col {t.col}",
         )
 
+    def _parse_f64_literal(self, literal: str, tok: LlvmToken) -> float:
+        try:
+            return parse_f64_literal(literal)
+        except LtcError as exc:
+            raise self._err(
+                ErrorCode.PARSE_LLVM_SYNTAX,
+                exc.diagnostic.message,
+                tok,
+                invariant="PARSE_LLVM",
+            ) from exc
+
     def _expect(self, kind: LlvmTokenKind, expected_value: str | None = None) -> LlvmToken:
         tok = self._cur()
         if tok.kind != kind:
@@ -452,7 +463,7 @@ class _LlvmParser:
         if ty == "f64":
             if val_tok.kind in (LlvmTokenKind.FLOAT, LlvmTokenKind.INT):
                 self._advance()
-                return parse_f64_literal(val_tok.value)
+                return self._parse_f64_literal(val_tok.value, val_tok)
             raise self._err(
                 ErrorCode.PARSE_LLVM_SYNTAX,
                 f"Expected double metadata operand, got {val_tok.value!r}",
@@ -1415,7 +1426,7 @@ class _LlvmParser:
             if ty in _ALLOWED_INT_TYPES:
                 return f"const:{ty}:{int(tok.value)}"
             if ty == "f64":
-                return f"const:f64:{format_f64_hex(float(tok.value))}"
+                return f"const:f64:{format_f64_hex(self._parse_f64_literal(tok.value, tok))}"
             raise self._err(
                 ErrorCode.PARSE_LLVM_SYNTAX,
                 f"Integer literal {tok.value!r} invalid for type {ty!r}",
@@ -1432,7 +1443,7 @@ class _LlvmParser:
                     invariant="PARSE_LLVM",
                 )
             self._advance()
-            fval = parse_f64_literal(tok.value)
+            fval = self._parse_f64_literal(tok.value, tok)
             return f"const:f64:{format_f64_hex(fval)}"
 
         raise self._err(

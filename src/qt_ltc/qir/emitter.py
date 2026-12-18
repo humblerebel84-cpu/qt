@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from llvmlite import ir
@@ -31,6 +32,8 @@ _I64 = ir.IntType(64)
 _F64 = ir.DoubleType()
 _VOID = ir.VoidType()
 _PTR = ir.PointerType()
+_I32_MIN = -(2**31)
+_I32_MAX = 2**31 - 1
 
 
 def _c_i32(value: int) -> Any:
@@ -61,7 +64,16 @@ def _lower_type(ty: LtcType) -> Any:
 def _req_int_attr(attrs: dict[str, AttrValue], key: str, op_name: str) -> int:
     val = attrs.get(key)
     if isinstance(val, int) and not isinstance(val, bool):
-        return val
+        if _I32_MIN <= val <= _I32_MAX:
+            return val
+        raise LtcError.create(
+            ErrorCode.PARSE_MLIR_SYNTAX,
+            "QIR_LOWER",
+            (
+                f"Operation {op_name!r} integer attribute {key!r} is outside i32 range "
+                f"[{_I32_MIN}, {_I32_MAX}]: {val!r}"
+            ),
+        )
     raise LtcError.create(
         ErrorCode.PARSE_MLIR_SYNTAX,
         "QIR_LOWER",
@@ -71,13 +83,30 @@ def _req_int_attr(attrs: dict[str, AttrValue], key: str, op_name: str) -> int:
 
 def _req_float_attr(attrs: dict[str, AttrValue], key: str, op_name: str) -> float:
     val = attrs.get(key)
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
-    raise LtcError.create(
-        ErrorCode.PARSE_MLIR_SYNTAX,
-        "QIR_LOWER",
-        f"Operation {op_name!r} missing required float attribute {key!r}",
-    )
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        raise LtcError.create(
+            ErrorCode.PARSE_MLIR_SYNTAX,
+            "QIR_LOWER",
+            f"Operation {op_name!r} missing required float attribute {key!r}",
+        )
+    try:
+        fval = float(val)
+    except (OverflowError, ValueError) as exc:
+        raise LtcError.create(
+            ErrorCode.PARSE_MLIR_SYNTAX,
+            "QIR_LOWER",
+            f"Operation {op_name!r} float attribute {key!r} is out of finite IEEE-754 range",
+            actual=type(val).__name__,
+        ) from exc
+    if not math.isfinite(fval):
+        raise LtcError.create(
+            ErrorCode.PARSE_MLIR_SYNTAX,
+            "QIR_LOWER",
+            f"Operation {op_name!r} float attribute {key!r} must be finite",
+            expected="finite f64",
+            actual=repr(fval),
+        )
+    return fval
 
 
 def _req_str_attr(attrs: dict[str, AttrValue], key: str, op_name: str) -> str:

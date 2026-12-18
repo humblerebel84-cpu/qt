@@ -8,6 +8,7 @@ from qt_ltc.core.constants import (
     ALLOWED_MLIR_OPS,
     CFG_BRANCH_OPS,
     LTC_TYPE_TO_LLVM_KIND,
+    compute_t_expire_cyc,
     is_valid_ltc_type,
     llvm_type_kind,
 )
@@ -91,6 +92,7 @@ __all__ = [
     "VerificationResult",
     "canonicalize_jcs",
     "canonicalize_mlir",
+    "compute_t_expire_cyc",
     "compute_verified_ir_hash",
     "compute_witness_hash",
     "format_f64_hex",

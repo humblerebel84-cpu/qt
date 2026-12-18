@@ -77,7 +77,7 @@
   eps_wc = 6.40e-3 : f64,
   eps_slack = 3.60e-3 : f64,
   template_lut_sym = @lut_sc_grid_2d_d9,
-  witness_hash = "sha256:36287fd449a957a06923004bcc4b737bc8d922ca7858d4ea428ee650fddecef6"
+  witness_hash = "sha256:aeb8fa624acba0712eb1b4122367cf3e6fae3e64920bb3fad7470e6d55b5d71c"
 >
 
 module attributes {

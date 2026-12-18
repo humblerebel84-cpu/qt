@@ -189,7 +189,7 @@
       "status": "ADMIT_CANDIDATE",
       "eps_wc": 0.0071,
       "D_buf_cyc": 21,
-      "pr_any_timeout": 0.00038
+      "pr_any_timeout": 0.00040852326563812444
     },
     {
       "d": 13,
@@ -210,5 +210,5 @@
   ],
   "selection_rule": "tampered_objective_after_signing",
   "selected_objective_value": 0.0064,
-  "witness_hash": "sha256:8a3e5624c7590c8fceaf12a84d41f0e1f28e245fef0536b6c5a9e2616c56b20c"
+  "witness_hash": "sha256:b65634f8ebc0e38eb5fe59620b10bc7188ad06a9b30bdee6703d5643b0df2f12"
 }

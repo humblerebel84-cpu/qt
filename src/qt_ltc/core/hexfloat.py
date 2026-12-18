@@ -21,7 +21,14 @@ def format_f64_hex(value: float) -> str:
             "CANONICAL_F64",
             f"Expected numeric f64 value, got {type(value).__name__}",
         )
-    fval = float(value)
+    try:
+        fval = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise LtcError.create(
+            ErrorCode.PARSE_MLIR_SYNTAX,
+            "CANONICAL_F64",
+            f"f64 value out of finite IEEE-754 range: {type(value).__name__}",
+        ) from exc
     if not math.isfinite(fval):
         raise LtcError.create(
             ErrorCode.PARSE_MLIR_SYNTAX,
@@ -58,7 +65,7 @@ def parse_f64_literal(literal: str) -> float:
 
     try:
         fval = float(stripped)
-    except ValueError as exc:
+    except (OverflowError, ValueError) as exc:
         raise LtcError.create(
             ErrorCode.PARSE_MLIR_SYNTAX,
             "CANONICAL_F64",

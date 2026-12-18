@@ -16,7 +16,7 @@ SCHEMAS_DIR = REPO_ROOT / "schemas"
 VALID_FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "valid"
 
 GOLDEN_PROFILE_HASH = "sha256:9f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e1"
-GOLDEN_WITNESS_HASH = "sha256:8a3e5624c7590c8fceaf12a84d41f0e1f28e245fef0536b6c5a9e2616c56b20c"
+GOLDEN_WITNESS_HASH = "sha256:b65634f8ebc0e38eb5fe59620b10bc7188ad06a9b30bdee6703d5643b0df2f12"
 
 
 def _load_json(path: Path) -> dict[str, Any]:

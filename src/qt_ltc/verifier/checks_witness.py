@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -70,7 +71,11 @@ def _dedup_diagnostics(diags: list[Diagnostic]) -> tuple[Diagnostic, ...]:
 
 def _as_float(val: JsonValue) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
+        try:
+            fval = float(val)
+        except (OverflowError, ValueError):
+            return None
+        return fval if math.isfinite(fval) else None
     return None
 
 

@@ -1,7 +1,15 @@
 from __future__ import annotations
 
+import math
+
 from qt_ltc.core.errors import ErrorCode, LtcError
-from qt_ltc.core.model import FactorySlotType, LqubitType, LtcType, SeamBatchType
+from qt_ltc.core.model import (
+    FactorySlotType,
+    LqubitType,
+    LtcType,
+    RendezvousPolicy,
+    SeamBatchType,
+)
 
 LTC_TYPE_TO_LLVM_KIND: dict[object, str] = {
     LqubitType: "ptr",
@@ -69,6 +77,49 @@ def llvm_type_kind(ty: LtcType) -> str:
             f"Unsupported or malformed LTC type {ty!r}",
         )
     return kind
+
+
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        fval = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def compute_t_expire_cyc(policy: RendezvousPolicy, tau_se_ns: int) -> int | None:
+    """Compute SPEC Section 3 comm-buffer TTL floor, returning None for invalid inputs."""
+    policy_obj: object = policy
+    if not isinstance(policy_obj, RendezvousPolicy):
+        return None
+    policy = policy_obj
+    if isinstance(tau_se_ns, bool) or not isinstance(tau_se_ns, int) or tau_se_ns <= 0:
+        return None
+    raw_tau_coh = _finite_float(policy.tau_coh_us)
+    raw_f0 = _finite_float(policy.f0_nominal)
+    raw_f_discard = _finite_float(policy.f_discard)
+    if raw_tau_coh is None or raw_f0 is None or raw_f_discard is None:
+        return None
+    if raw_tau_coh <= 0.0 or raw_f_discard <= 0.25 or raw_f0 <= 0.25:
+        return None
+    try:
+        ratio = (raw_f0 - 0.25) / (raw_f_discard - 0.25)
+        if not math.isfinite(ratio):
+            return None
+        if ratio <= 1.0:
+            return 0
+        tau_coh_cyc = (raw_tau_coh * 1000.0) / float(tau_se_ns)
+        log_ratio = math.log(ratio)
+        if not math.isfinite(tau_coh_cyc) or not math.isfinite(log_ratio):
+            return None
+        raw = tau_coh_cyc * log_ratio
+        if not math.isfinite(raw):
+            return None
+        return math.floor(raw)
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return None
 
 
 ALLOWED_CLIFFORD_GATES: frozenset[str] = frozenset(
