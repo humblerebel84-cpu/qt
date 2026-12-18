@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from qt_ltc.core.errors import Diagnostic
-from qt_ltc.core.model import StallMode
+from qt_ltc.core.model import MlirModule, StallMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,15 +51,29 @@ class StallEvaluationResult:
 
 @dataclass(frozen=True, slots=True)
 class HazardVerifyResult:
-    """Typed contract boundary for Pass 3 (`ltc-hazard-verify`, M4b)."""
+    """Typed contract boundary for Pass 3 (`ltc-hazard-verify`, M4b).
 
-    H_max_cyc: int
-    spec_cap_cyc: int
-    T_prog_cyc: int
-    eps_wc: float
-    eps_slack: float
-    program_eps_suffix_entry: float
+    Note: ``stamped_module`` carries updated ``admitted`` metrics and ``eps_suffix``
+    attributes, while retaining the prior ``admitted.witness_hash`` until
+    ``assemble_and_stamp_artifacts()`` signs the final witness bundle.
+    """
+
+    H_max_cyc: int | None
+    spec_cap_cyc: int | None
+    T_prog_cyc: int | None
+    eps_wc: float | None
+    eps_slack: float | None
+    program_eps_suffix_entry: float | None
     diagnostics: tuple[Diagnostic, ...]
+    k_merges: int | None = None
+    required_pool: int | None = None
+    max_merge_end_cyc: int | None = None
+    D_buf_cyc: int | None = None
+    M_max: int | None = None
+    eps_event: float | None = None
+    eps_fault_events: float | None = None
+    eps_tail_overflow: float | None = None
+    stamped_module: MlirModule | None = None
 
     @property
     def passed(self) -> bool:

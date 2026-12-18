@@ -14,7 +14,7 @@ from qt_ltc.core.constants import (
     switch_case_bounds,
     unsupported_mlir_op_message,
 )
-from qt_ltc.core.errors import Diagnostic, ErrorCode
+from qt_ltc.core.errors import Diagnostic, ErrorCode, LtcError
 from qt_ltc.core.model import (
     AttrValue,
     DefectEnvelope,
@@ -55,6 +55,174 @@ def _iter_region_ops(region: MlirRegion) -> list[MlirOp]:
             for sub in op.regions:
                 out.extend(_iter_region_ops(sub))
     return out
+
+
+def _op_latency_or_zero(op: MlirOp) -> int:
+    lat = _get_int_attr(_attr_map(op), "latency_cyc")
+    return 0 if lat is None else lat
+
+
+def _first_ltc_positions(
+    blk: MlirBlock,
+    by_label: dict[str, MlirBlock],
+    reachable: set[str],
+    visiting: set[str] | None = None,
+) -> list[tuple[str, int]]:
+    seen = set() if visiting is None else set(visiting)
+    stack = [blk.label]
+    found: list[tuple[str, int]] = []
+    found_set: set[tuple[str, int]] = set()
+    while stack:
+        label = stack.pop()
+        if label in seen or label not in reachable:
+            continue
+        seen.add(label)
+        current = by_label.get(label)
+        if current is None:
+            continue
+        found_idx: int | None = None
+        for idx, op in enumerate(current.ops):
+            if op.op_name.startswith("ltc."):
+                found_idx = idx
+                break
+        if found_idx is not None:
+            pos = (label, found_idx)
+            if pos not in found_set:
+                found_set.add(pos)
+                found.append(pos)
+            continue
+        if current.ops and current.ops[-1].successors:
+            for succ_lbl in reversed(current.ops[-1].successors):
+                if succ_lbl not in seen:
+                    stack.append(succ_lbl)
+    return found
+
+
+def _next_ltc_positions(
+    blk: MlirBlock,
+    idx: int,
+    by_label: dict[str, MlirBlock],
+    reachable: set[str],
+) -> list[tuple[str, int]]:
+    for next_idx in range(idx + 1, len(blk.ops)):
+        if blk.ops[next_idx].op_name.startswith("ltc."):
+            return [(blk.label, next_idx)]
+    if blk.ops and blk.ops[-1].successors:
+        out: list[tuple[str, int]] = []
+        seen_pos: set[tuple[str, int]] = set()
+        for succ_lbl in blk.ops[-1].successors:
+            succ_blk = by_label.get(succ_lbl)
+            if succ_blk is not None:
+                for pos in _first_ltc_positions(succ_blk, by_label, reachable, {blk.label}):
+                    if pos not in seen_pos:
+                        seen_pos.add(pos)
+                        out.append(pos)
+        return out
+    return []
+
+
+def _ltc_postorder_positions(
+    entry_positions: list[tuple[str, int]],
+    by_label: dict[str, MlirBlock],
+    reachable: set[str],
+) -> list[tuple[str, int]]:
+    """Iterative post-order traversal of reachable ltc op positions (cycle-safe)."""
+    order: list[tuple[str, int]] = []
+    active: set[tuple[str, int]] = set()
+    visited: set[tuple[str, int]] = set()
+    for start in entry_positions:
+        if start in visited:
+            continue
+        stack: list[tuple[tuple[str, int], bool]] = [(start, False)]
+        while stack:
+            pos, expanded = stack.pop()
+            if pos in visited:
+                continue
+            if expanded:
+                active.discard(pos)
+                visited.add(pos)
+                order.append(pos)
+                continue
+            if pos in active:
+                continue
+            active.add(pos)
+            stack.append((pos, True))
+            blk = by_label.get(pos[0])
+            if blk is None:
+                continue
+            for nxt in _next_ltc_positions(blk, pos[1], by_label, reachable):
+                if nxt not in visited:
+                    stack.append((nxt, False))
+    return order
+
+
+def compute_function_t_prog_cyc(func: MlirFunc) -> int:
+    """Return longest reachable-path ltc.* latency in physical QEC cycles for one function."""
+    blocks = func.body.blocks
+    if not blocks:
+        return 0
+    reachable = _reachable_block_labels(func)
+    by_label = {blk.label: blk for blk in blocks}
+    entry_positions = _first_ltc_positions(blocks[0], by_label, reachable)
+    if not entry_positions:
+        return 0
+    order = _ltc_postorder_positions(entry_positions, by_label, reachable)
+    memo: dict[tuple[str, int], int] = {}
+    for pos in order:
+        blk = by_label[pos[0]]
+        nexts = _next_ltc_positions(blk, pos[1], by_label, reachable)
+        downstream = max((memo[nxt] for nxt in nexts if nxt in memo), default=0)
+        memo[pos] = _op_latency_or_zero(blk.ops[pos[1]]) + downstream
+    return max((memo[pos] for pos in entry_positions), default=0)
+
+
+def compute_t_prog_cyc(funcs: tuple[MlirFunc, ...]) -> int:
+    """Return total reachable longest-path program latency across functions."""
+    return sum(compute_function_t_prog_cyc(func) for func in funcs)
+
+
+def _is_barrier_op(op: MlirOp, barrier_set: frozenset[str]) -> bool:
+    branch_class = _attr_map(op).get("branch_class")
+    if branch_class == "hard_barrier":
+        return True
+    if isinstance(branch_class, str) and branch_class in barrier_set:
+        return True
+    return op.op_name in barrier_set
+
+
+def _function_h_max_cyc(func: MlirFunc, barriers: frozenset[str]) -> int:
+    blocks = func.body.blocks
+    if not blocks:
+        return 0
+    reachable_blocks = _reachable_block_labels(func)
+    by_label = {blk.label: blk for blk in blocks}
+    entry_positions = _first_ltc_positions(blocks[0], by_label, reachable_blocks)
+    if not entry_positions:
+        return 0
+    order = _ltc_postorder_positions(entry_positions, by_label, reachable_blocks)
+    memo: dict[tuple[str, int], int] = {}
+    for pos in order:
+        blk = by_label[pos[0]]
+        op = blk.ops[pos[1]]
+        lat = _op_latency_or_zero(op)
+        if _is_barrier_op(op, barriers):
+            memo[pos] = lat
+        else:
+            nexts = _next_ltc_positions(blk, pos[1], by_label, reachable_blocks)
+            downstream = max((memo[nxt] for nxt in nexts if nxt in memo), default=0)
+            memo[pos] = lat + downstream
+    return max(memo.values(), default=0)
+
+
+def compute_h_max_cyc(funcs: tuple[MlirFunc, ...], barrier_set: tuple[str, ...]) -> int:
+    """Return maximum reachable-path barrier horizon in cycles.
+
+    Unreachable blocks and mutually exclusive branches are handled by longest-path
+    DP over the CFG. A hard barrier terminates the current horizon after its own
+    latency (matching ``compute_t_prog_cyc`` for barrier-free programs).
+    """
+    barriers = frozenset(barrier_set)
+    return max((_function_h_max_cyc(func, barriers) for func in funcs), default=0)
 
 
 def _collect_func_types(func: MlirFunc) -> dict[str, LtcType]:
@@ -106,6 +274,111 @@ def _finite_float(value: object) -> float | None:
     return fval if math.isfinite(fval) else None
 
 
+def compute_op_hazard(op: MlirOp, r_cyc_resid: float) -> float:
+    """Compute exact ``latency_cyc * r_cyc_resid + error_cost`` with strict validation."""
+    r_val = _finite_float(r_cyc_resid)
+    if r_val is None or r_val < 0.0:
+        raise LtcError.create(
+            ErrorCode.PARSE_MLIR_SYNTAX,
+            "QIR_LOWER",
+            f"r_cyc_resid must be finite and >= 0, got {r_cyc_resid!r}",
+            expected="finite >= 0",
+            actual=repr(r_cyc_resid),
+        )
+    attrs = _attr_map(op)
+    lat_raw = attrs.get("latency_cyc")
+    lat_val = _finite_float(lat_raw)
+    if (
+        isinstance(lat_raw, bool)
+        or not isinstance(lat_raw, int)
+        or lat_val is None
+        or lat_val < 0.0
+    ):
+        raise LtcError.create(
+            ErrorCode.PARSE_MLIR_SYNTAX,
+            "QIR_LOWER",
+            (
+                f"Operation {op.op_name!r} missing or invalid non-negative finite integer "
+                "attribute 'latency_cyc'"
+            ),
+            expected="finite integer >= 0",
+            actual=repr(lat_raw),
+        )
+    err_raw = attrs.get("error_cost")
+    err_val = _finite_float(err_raw)
+    if err_val is None or err_val < 0.0:
+        raise LtcError.create(
+            ErrorCode.PARSE_MLIR_SYNTAX,
+            "QIR_LOWER",
+            (
+                f"Operation {op.op_name!r} missing or invalid non-negative finite float "
+                "attribute 'error_cost'"
+            ),
+            expected="finite float >= 0",
+            actual=repr(err_raw),
+        )
+    hazard = lat_val * r_val + err_val
+    if not math.isfinite(hazard):
+        raise LtcError.create(
+            ErrorCode.PARSE_MLIR_SYNTAX,
+            "QIR_LOWER",
+            f"Operation {op.op_name!r} produced non-finite op_hazard",
+            expected="finite op_hazard",
+            actual=repr(hazard),
+        )
+    return hazard
+
+
+def compute_spec_cap_cyc(d_buf_cyc: int, h_max_cyc: int) -> int:
+    """Return the V4 speculation cap ``min(d_buf_cyc, h_max_cyc)``."""
+    return min(d_buf_cyc, h_max_cyc)
+
+
+def compute_eps_wc(
+    program_eps_suffix_entry: float,
+    *,
+    eps_max: float,
+    eps_fault_events: float = 0.0,
+    eps_tail_overflow: float = 0.0,
+) -> tuple[float, float]:
+    """Return ``(eps_wc, eps_slack)`` consistent with V5 conservation."""
+    eps_wc = program_eps_suffix_entry + eps_fault_events + eps_tail_overflow
+    return eps_wc, eps_max - eps_wc
+
+
+def extract_merge_scalars(
+    funcs: tuple[MlirFunc, ...],
+    admitted_d: int,
+) -> tuple[int, int, int]:
+    """Extract ``(k_merges, required_pool, max_merge_end_cyc)`` matching V9 accumulation."""
+    k_merges = 0
+    required_pool = 0
+    max_merge_end_cyc = 0
+    for func in funcs:
+        env = _collect_func_types(func)
+        elapsed_cyc = 0
+        for op in _iter_region_ops(func.body):
+            attrs = _attr_map(op)
+            lat = _get_int_attr(attrs, "latency_cyc") or 0
+            if op.op_name == "ltc.remote_seam_merge":
+                k_merges += 1
+                seam_d = _get_int_attr(attrs, "seam_d") or admitted_d
+                batch_ty = env.get(op.operands[2]) if len(op.operands) >= 3 else None
+                if isinstance(batch_ty, SeamBatchType) and batch_ty.mode == "refill":
+                    required_pool += 2 * seam_d - 1
+                else:
+                    required_pool += seam_d * (2 * seam_d - 1)
+                explicit_start = _get_int_attr(attrs, "start_cyc") or _get_int_attr(
+                    attrs, "last_merge_cyc"
+                )
+                merge_start = (
+                    max(elapsed_cyc, explicit_start) if explicit_start is not None else elapsed_cyc
+                )
+                max_merge_end_cyc = max(max_merge_end_cyc, merge_start + seam_d)
+            elapsed_cyc += lat
+    return k_merges, required_pool, max_merge_end_cyc
+
+
 def _append_required_attr_diag(
     func_sym: str,
     op_name: str,
@@ -126,7 +399,13 @@ def _append_required_attr_diag(
     )
 
 
-def _check_ltc_op_attrs(func_sym: str, op: MlirOp, diags: list[Diagnostic]) -> None:
+def _check_ltc_op_attrs(
+    func_sym: str,
+    op: MlirOp,
+    diags: list[Diagnostic],
+    *,
+    require_eps_suffix: bool = True,
+) -> None:
     """Validate ltc.* attributes required for direct QIR lowering (emitter parity)."""
     attrs = _attr_map(op)
     op_name = op.op_name
@@ -135,18 +414,37 @@ def _check_ltc_op_attrs(func_sym: str, op: MlirOp, diags: list[Diagnostic]) -> N
     if not isinstance(branch_class, str):
         _append_required_attr_diag(func_sym, op_name, "branch_class", "string", branch_class, diags)
 
-    for key in ("latency_cyc", "component_id"):
-        val = attrs.get(key)
-        if not (isinstance(val, int) and not isinstance(val, bool)):
-            _append_required_attr_diag(func_sym, op_name, key, "integer", val, diags)
+    latency = attrs.get("latency_cyc")
+    if not (isinstance(latency, int) and not isinstance(latency, bool)) or latency < 0:
+        _append_required_attr_diag(
+            func_sym,
+            op_name,
+            "latency_cyc",
+            "non-negative integer",
+            latency,
+            diags,
+        )
+    component_id = attrs.get("component_id")
+    if not (isinstance(component_id, int) and not isinstance(component_id, bool)):
+        _append_required_attr_diag(
+            func_sym,
+            op_name,
+            "component_id",
+            "integer",
+            component_id,
+            diags,
+        )
 
-    for key in ("eps_suffix", "error_cost"):
+    float_keys = ("error_cost", "eps_suffix") if require_eps_suffix else ("error_cost",)
+    for key in float_keys:
         val = attrs.get(key)
         if (
             not (isinstance(val, (int, float)) and not isinstance(val, bool))
             or _finite_float(val) is None
+            or (key == "error_cost" and val < 0.0)
         ):
-            _append_required_attr_diag(func_sym, op_name, key, "finite float", val, diags)
+            expected = "non-negative finite float" if key == "error_cost" else "finite float"
+            _append_required_attr_diag(func_sym, op_name, key, expected, val, diags)
 
     if op_name == "ltc.code_convert":
         for key in ("src_d", "dst_d"):
@@ -751,6 +1049,72 @@ def _check_v2(module: MlirModule, diags: list[Diagnostic]) -> None:
     diags.extend(validate_template_lut(module.template_lut, module.profile))
 
 
+def _is_nonneg_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_pos_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def compute_required_d_buf_cyc(
+    profile: ProfileFingerprint,
+    template_lut: tuple[TemplateEntry, ...],
+) -> int:
+    """Compute V3 required buffer depth ``max ceil((t_io + t_dec0 + t_dec) / tau_se)``."""
+    if not template_lut:
+        raise LtcError.create(
+            ErrorCode.V3_DBUF_UNDERPROVISIONED,
+            "V3",
+            "template_lut must not be empty when computing required D_buf_cyc",
+            location="template_lut",
+            expected="non-empty tuple",
+            actual="empty",
+        )
+    if not _is_pos_int(profile.tau_se_ns):
+        raise LtcError.create(
+            ErrorCode.V3_DBUF_UNDERPROVISIONED,
+            "V3",
+            "profile.tau_se_ns must be a positive integer",
+            location="profile.tau_se_ns",
+            expected="> 0",
+            actual=repr(profile.tau_se_ns),
+        )
+    if not _is_nonneg_int(profile.t_io_ns):
+        raise LtcError.create(
+            ErrorCode.V3_DBUF_UNDERPROVISIONED,
+            "V3",
+            "profile.t_io_ns must be a non-negative integer",
+            location="profile.t_io_ns",
+            expected=">= 0",
+            actual=repr(profile.t_io_ns),
+        )
+    if not _is_nonneg_int(profile.t_dec0_ns):
+        raise LtcError.create(
+            ErrorCode.V3_DBUF_UNDERPROVISIONED,
+            "V3",
+            "profile.t_dec0_ns must be a non-negative integer",
+            location="profile.t_dec0_ns",
+            expected=">= 0",
+            actual=repr(profile.t_dec0_ns),
+        )
+    for idx, tmpl in enumerate(template_lut):
+        if not _is_nonneg_int(tmpl.t_dec_ns):
+            raise LtcError.create(
+                ErrorCode.V3_DBUF_UNDERPROVISIONED,
+                "V3",
+                f"template_lut[{idx}].t_dec_ns must be a non-negative integer",
+                location=f"template_lut[{idx}].t_dec_ns",
+                expected=">= 0",
+                actual=repr(tmpl.t_dec_ns),
+            )
+    return max(
+        (profile.t_io_ns + profile.t_dec0_ns + tmpl.t_dec_ns + profile.tau_se_ns - 1)
+        // profile.tau_se_ns
+        for tmpl in template_lut
+    )
+
+
 def _check_v3(module: MlirModule, diags: list[Diagnostic]) -> None:
     p = module.profile
     tau_se_valid = (
@@ -770,10 +1134,11 @@ def _check_v3(module: MlirModule, diags: list[Diagnostic]) -> None:
         return
 
     # Exact integer ceiling avoids floating-point division drift: ceil(num / den)
-    required_d_buf = max(
-        (p.t_io_ns + p.t_dec0_ns + tmpl.t_dec_ns + p.tau_se_ns - 1) // p.tau_se_ns
-        for tmpl in module.template_lut
-    )
+    try:
+        required_d_buf = compute_required_d_buf_cyc(p, module.template_lut)
+    except LtcError as exc:
+        diags.extend(exc.diagnostics)
+        return
     if module.admitted.D_buf_cyc < required_d_buf:
         diags.append(
             Diagnostic(
@@ -797,7 +1162,7 @@ def _check_v3(module: MlirModule, diags: list[Diagnostic]) -> None:
 
 
 def _check_v4(module: MlirModule, diags: list[Diagnostic]) -> None:
-    expected_cap = min(module.admitted.D_buf_cyc, module.admitted.H_max_cyc)
+    expected_cap = compute_spec_cap_cyc(module.admitted.D_buf_cyc, module.admitted.H_max_cyc)
     if module.admitted.spec_cap_cyc != expected_cap:
         diags.append(
             Diagnostic(
@@ -809,18 +1174,20 @@ def _check_v4(module: MlirModule, diags: list[Diagnostic]) -> None:
             )
         )
 
+    computed_h_max = compute_h_max_cyc(module.functions, module.profile.barrier_set)
+    effective_cap = min(module.admitted.spec_cap_cyc, computed_h_max)
     for func in module.functions:
         for op in _iter_region_ops(func.body):
             if op.op_name == "ltc.cond_clifford":
                 max_sink = _get_int_attr(_attr_map(op), "max_sink_cyc")
-                if max_sink is not None and max_sink > module.admitted.spec_cap_cyc:
+                if max_sink is not None and max_sink > effective_cap:
                     diags.append(
                         Diagnostic(
                             code=ErrorCode.V4_SINK_EXCEEDS_SPECCAP,
                             invariant="V4",
                             message="ltc.cond_clifford max_sink_cyc exceeds admitted.spec_cap_cyc",
                             location=f"@{func.sym_name}",
-                            expected=f"<= {module.admitted.spec_cap_cyc}",
+                            expected=f"<= {effective_cap}",
                             actual=str(max_sink),
                         )
                     )
@@ -847,7 +1214,8 @@ def _check_v5(module: MlirModule, diags: list[Diagnostic]) -> None:
             )
         )
     else:
-        total = finite_wc + finite_slack
+        computed_wc, _ = compute_eps_wc(finite_wc, eps_max=finite_max)
+        total = computed_wc + finite_slack
         if abs(total - finite_max) > _V5_TOL:
             diags.append(
                 Diagnostic(
@@ -1093,6 +1461,33 @@ def _check_op_allowlist(module: MlirModule, diags: list[Diagnostic]) -> None:
                     )
 
 
+def validate_op_allowlist(module: MlirModule) -> tuple[Diagnostic, ...]:
+    """Return structured allowlist diagnostics for a module (shared verifier/Pass 3)."""
+    diags: list[Diagnostic] = []
+    _check_op_allowlist(module, diags)
+    return tuple(diags)
+
+
+def validate_hazard_preconditions(module: MlirModule) -> tuple[Diagnostic, ...]:
+    """Validate V1/V2 plus structure/typing/SSA/gates/V7/V8 without eps_suffix."""
+    diags: list[Diagnostic] = []
+    _check_v1(module, None, diags)
+    _check_v2(module, diags)
+    _, resid_diags = validate_resid_template(
+        module.template_lut,
+        module.envelope,
+        module.profile,
+        module.resid_tmpl_id,
+    )
+    diags.extend(resid_diags)
+    _check_op_allowlist(module, diags)
+    _check_cfg_well_formedness(module, diags)
+    _check_op_typing(module, diags, require_eps_suffix=False)
+    _check_v7(module, diags)
+    _check_v8(module, diags)
+    return tuple(diags)
+
+
 def _check_region_ops_typing(
     func_sym: str,
     func_result_types: tuple[LtcType, ...],
@@ -1100,6 +1495,8 @@ def _check_region_ops_typing(
     env: dict[str, LtcType],
     specs: dict[str, tuple[tuple[str, ...], tuple[str, ...]]],
     diags: list[Diagnostic],
+    *,
+    require_eps_suffix: bool = True,
 ) -> None:
     for blk in region.blocks:
         for op in blk.ops:
@@ -1107,7 +1504,12 @@ def _check_region_ops_typing(
                 continue
             spec = specs.get(op.op_name)
             if spec is not None:
-                _check_ltc_op_attrs(func_sym, op, diags)
+                _check_ltc_op_attrs(
+                    func_sym,
+                    op,
+                    diags,
+                    require_eps_suffix=require_eps_suffix,
+                )
                 _check_op_sig(func_sym, op, env, spec[0], spec[1], diags)
                 if op.op_name == "ltc.cond_clifford":
                     gate = _attr_map(op).get("gate")
@@ -1202,7 +1604,12 @@ def _check_function_type_validity(func: MlirFunc, diags: list[Diagnostic]) -> No
     walk_region(func.body)
 
 
-def _check_op_typing(module: MlirModule, diags: list[Diagnostic]) -> None:
+def _check_op_typing(
+    module: MlirModule,
+    diags: list[Diagnostic],
+    *,
+    require_eps_suffix: bool = True,
+) -> None:
     specs: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         "ltc.code_convert": (("lqubit",), ("lqubit",)),
         "ltc.patch_rotate": (("lqubit",), ("lqubit",)),
@@ -1226,7 +1633,15 @@ def _check_op_typing(module: MlirModule, diags: list[Diagnostic]) -> None:
         _check_function_type_validity(func, diags)
         diags.extend(validate_function_ssa_and_dominance(func))
         env = _collect_func_types(func)
-        _check_region_ops_typing(func.sym_name, func.result_types, func.body, env, specs, diags)
+        _check_region_ops_typing(
+            func.sym_name,
+            func.result_types,
+            func.body,
+            env,
+            specs,
+            diags,
+            require_eps_suffix=require_eps_suffix,
+        )
         _check_function_lowerability(func, env, diags)
 
 
@@ -1330,50 +1745,249 @@ def _check_cfg_well_formedness(module: MlirModule, diags: list[Diagnostic]) -> N
         _check_region_cfg(func.body, func.sym_name, "entry", diags)
 
 
-def _tail_entry_suffixes(
-    ops: tuple[MlirOp, ...],
-    blk: MlirBlock,
-    by_label: dict[str, MlirBlock],
-    exit_suffixes: list[float],
-    visiting: set[str],
-    memo: dict[tuple[str, tuple[float, ...]], list[float]] | None = None,
-) -> list[float]:
-    for op in ops:
+def validate_cfg_well_formedness(module: MlirModule) -> tuple[Diagnostic, ...]:
+    """Return structured CFG diagnostics for all blocks (including unreachable ones)."""
+    diags: list[Diagnostic] = []
+    _check_cfg_well_formedness(module, diags)
+    return tuple(diags)
+
+
+def _first_block_ltc_suffixes(blk: MlirBlock) -> list[float] | None:
+    for op in blk.ops:
         if op.op_name.startswith("ltc."):
             s_val = _get_float_attr(_attr_map(op), "eps_suffix")
             return [s_val] if s_val is not None else []
-
-    if blk.ops and blk.ops[-1].successors:
-        if blk.label in visiting:
-            return []
-        next_visiting = {*visiting, blk.label}
-        succ_out: list[float] = []
-        for succ_lbl in blk.ops[-1].successors:
-            succ_blk = by_label.get(succ_lbl)
-            if succ_blk is not None:
-                succ_out.extend(
-                    _block_entry_suffixes(succ_blk, by_label, exit_suffixes, next_visiting, memo)
-                )
-        return succ_out
-    return list(exit_suffixes)
+    return None
 
 
-def _block_entry_suffixes(
+def compute_block_entry_suffixes(
     blk: MlirBlock,
     by_label: dict[str, MlirBlock],
-    exit_suffixes: list[float],
-    visiting: set[str],
+    exit_suffixes: list[float] | tuple[float, ...] = (0.0,),
+    visiting: set[str] | None = None,
     memo: dict[tuple[str, tuple[float, ...]], list[float]] | None = None,
 ) -> list[float]:
-    if not visiting and memo is not None:
-        key = (blk.label, tuple(exit_suffixes))
-        cached = memo.get(key)
+    """Return downstream suffix candidates at block entry using existing eps_suffix attrs."""
+    exit_list = [float(value) for value in exit_suffixes]
+    exit_key = tuple(exit_list)
+    blocked = set() if visiting is None else set(visiting)
+    can_use_memo = not blocked and memo is not None
+
+    direct = _first_block_ltc_suffixes(blk)
+    if direct is not None:
+        if can_use_memo and memo is not None:
+            memo[(blk.label, exit_key)] = direct
+        return list(direct)
+    if can_use_memo and memo is not None:
+        cached = memo.get((blk.label, exit_key))
         if cached is not None:
-            return cached
-        res = _tail_entry_suffixes(blk.ops, blk, by_label, exit_suffixes, visiting, memo)
-        memo[key] = res
-        return res
-    return _tail_entry_suffixes(blk.ops, blk, by_label, exit_suffixes, visiting, memo)
+            return list(cached)
+    if blk.label in blocked:
+        return []
+
+    local_results: dict[str, list[float]] = {}
+    saw_cycle: dict[str, bool] = {blk.label: False}
+    on_stack: set[str] = {blk.label}
+    stack: list[tuple[str, int]] = [(blk.label, 0)]
+
+    while stack:
+        label, idx = stack[-1]
+        cur_blk = by_label.get(label)
+        succs = cur_blk.ops[-1].successors if (cur_blk is not None and cur_blk.ops) else ()
+        if idx < len(succs):
+            stack[-1] = (label, idx + 1)
+            succ_lbl = succs[idx]
+            if succ_lbl in local_results:
+                if saw_cycle.get(succ_lbl, False):
+                    saw_cycle[label] = True
+                continue
+            if succ_lbl in on_stack or succ_lbl in blocked:
+                saw_cycle[label] = True
+                continue
+            if can_use_memo and memo is not None and (succ_lbl, exit_key) in memo:
+                continue
+            succ_blk = by_label.get(succ_lbl)
+            if succ_blk is None:
+                continue
+            succ_direct = _first_block_ltc_suffixes(succ_blk)
+            if succ_direct is not None:
+                local_results[succ_lbl] = succ_direct
+                saw_cycle[succ_lbl] = False
+                if can_use_memo and memo is not None:
+                    memo[(succ_lbl, exit_key)] = succ_direct
+                continue
+            on_stack.add(succ_lbl)
+            saw_cycle[succ_lbl] = False
+            stack.append((succ_lbl, 0))
+        else:
+            stack.pop()
+            on_stack.discard(label)
+            if succs:
+                out_vals: list[float] = []
+                for succ_lbl in succs:
+                    if succ_lbl in local_results:
+                        out_vals.extend(local_results[succ_lbl])
+                    elif can_use_memo and memo is not None and (succ_lbl, exit_key) in memo:
+                        out_vals.extend(memo[(succ_lbl, exit_key)])
+                res = list(dict.fromkeys(out_vals))
+            else:
+                res = list(exit_list)
+            local_results[label] = res
+            if can_use_memo and memo is not None and not saw_cycle.get(label, False):
+                memo[(label, exit_key)] = res
+
+    return list(local_results.get(blk.label, []))
+
+
+def _reachable_region_labels(region: MlirRegion) -> set[str]:
+    blocks = region.blocks
+    if not blocks:
+        return set()
+    by_label = {blk.label: blk for blk in blocks}
+    reachable: set[str] = set()
+    stack = [blocks[0].label]
+    while stack:
+        label = stack.pop()
+        if label in reachable:
+            continue
+        reachable.add(label)
+        blk = by_label.get(label)
+        if blk is None or not blk.ops:
+            continue
+        for succ in blk.ops[-1].successors:
+            if succ not in reachable:
+                stack.append(succ)
+    return reachable
+
+
+def _reachable_block_labels(func: MlirFunc) -> set[str]:
+    return _reachable_region_labels(func.body)
+
+
+def compute_function_suffixes(
+    func: MlirFunc,
+    r_cyc_resid: float,
+    *,
+    exit_suffixes: tuple[float, ...] = (0.0,),
+) -> dict[tuple[str, str, int], float]:
+    """Synthesize exact backward-DAG ``eps_suffix`` values for every ltc.* op.
+
+    Keys are ``(func.sym_name, block.label, op_index)``. Branch/switch joins use
+    the maximum downstream suffix (matching V6's all-successor monotonicity
+    requirement). Reachable cycles fail closed with ``ADMIT_UNBOUNDED_CFG_CYCLE``.
+    """
+    blocks = func.body.blocks
+    by_label = {blk.label: blk for blk in blocks}
+    reachable = _reachable_block_labels(func)
+    exit_value = max(exit_suffixes) if exit_suffixes else 0.0
+    suffixes: dict[tuple[str, str, int], float] = {}
+    memo: dict[str, float] = {}
+    visiting: set[str] = set()
+
+    for root_blk in blocks:
+        if root_blk.label in memo:
+            continue
+        visiting.add(root_blk.label)
+        stack: list[tuple[str, int]] = [(root_blk.label, 0)]
+        while stack:
+            label, succ_idx = stack[-1]
+            blk = by_label[label]
+            succs = blk.ops[-1].successors if blk.ops else ()
+            if succ_idx < len(succs):
+                stack[-1] = (label, succ_idx + 1)
+                succ_lbl = succs[succ_idx]
+                if succ_lbl not in by_label or succ_lbl in memo:
+                    continue
+                if succ_lbl in visiting:
+                    if succ_lbl in reachable:
+                        raise LtcError.create(
+                            ErrorCode.ADMIT_UNBOUNDED_CFG_CYCLE,
+                            "CFG",
+                            f"Reachable CFG cycle detected in @{func.sym_name}:{succ_lbl}",
+                            location=f"@{func.sym_name}:{succ_lbl}",
+                        )
+                    continue
+                visiting.add(succ_lbl)
+                stack.append((succ_lbl, 0))
+            else:
+                stack.pop()
+                succ_values = [memo.get(s, 0.0) for s in succs if s in by_label]
+                downstream = max(succ_values) if succ_values else exit_value
+                for idx in range(len(blk.ops) - 1, -1, -1):
+                    op = blk.ops[idx]
+                    if op.op_name.startswith("ltc."):
+                        hazard = compute_op_hazard(op, r_cyc_resid)
+                        suffix = hazard + downstream
+                        if not math.isfinite(suffix):
+                            raise LtcError.create(
+                                ErrorCode.PARSE_MLIR_SYNTAX,
+                                "QIR_LOWER",
+                                f"Non-finite eps_suffix synthesized for {op.op_name!r}",
+                                expected="finite eps_suffix",
+                                actual=repr(suffix),
+                            )
+                        suffixes[(func.sym_name, blk.label, idx)] = suffix
+                        downstream = suffix
+                visiting.remove(label)
+                memo[label] = downstream
+    return suffixes
+
+
+def compute_function_entry_suffix(
+    func: MlirFunc,
+    suffixes: dict[tuple[str, str, int], float],
+    *,
+    exit_suffix: float = 0.0,
+) -> float:
+    """Compute entry suffix from a synthesized suffix map, propagating through empty blocks."""
+    blocks = func.body.blocks
+    if not blocks:
+        return exit_suffix
+    by_label = {blk.label: blk for blk in blocks}
+    reachable = _reachable_block_labels(func)
+    memo: dict[str, float] = {}
+    visiting: set[str] = {blocks[0].label}
+    stack: list[tuple[str, int]] = [(blocks[0].label, 0)]
+
+    while stack:
+        label, succ_idx = stack[-1]
+        blk = by_label[label]
+        first_suffix: float | None = None
+        for idx, op in enumerate(blk.ops):
+            if op.op_name.startswith("ltc."):
+                first_suffix = suffixes[(func.sym_name, blk.label, idx)]
+                break
+        if first_suffix is not None:
+            stack.pop()
+            visiting.discard(label)
+            memo[label] = first_suffix
+            continue
+
+        succs = blk.ops[-1].successors if blk.ops else ()
+        if succ_idx < len(succs):
+            stack[-1] = (label, succ_idx + 1)
+            succ_lbl = succs[succ_idx]
+            if succ_lbl not in by_label or succ_lbl in memo:
+                continue
+            if succ_lbl in visiting:
+                if succ_lbl in reachable:
+                    raise LtcError.create(
+                        ErrorCode.ADMIT_UNBOUNDED_CFG_CYCLE,
+                        "CFG",
+                        f"Reachable CFG cycle detected in @{func.sym_name}:{succ_lbl}",
+                        location=f"@{func.sym_name}:{succ_lbl}",
+                    )
+                continue
+            visiting.add(succ_lbl)
+            stack.append((succ_lbl, 0))
+        else:
+            stack.pop()
+            succ_vals = [memo.get(s, exit_suffix) for s in succs if s in by_label]
+            value = max(succ_vals) if succ_vals else exit_suffix
+            visiting.discard(label)
+            memo[label] = value
+
+    return memo[blocks[0].label]
 
 
 def _check_region_v6(
@@ -1384,15 +1998,18 @@ def _check_region_v6(
     diags: list[Diagnostic],
 ) -> None:
     by_label: dict[str, MlirBlock] = {blk.label: blk for blk in region.blocks}
+    reachable = _reachable_region_labels(region)
     memo: dict[tuple[str, tuple[float, ...]], list[float]] = {}
     for blk in region.blocks:
+        if blk.label not in reachable:
+            continue
         if blk.ops and blk.ops[-1].successors:
             downstream: list[float] = []
             for succ_lbl in blk.ops[-1].successors:
                 succ_blk = by_label.get(succ_lbl)
                 if succ_blk is not None:
                     downstream.extend(
-                        _block_entry_suffixes(succ_blk, by_label, exit_suffixes, set(), memo)
+                        compute_block_entry_suffixes(succ_blk, by_label, exit_suffixes, set(), memo)
                     )
         else:
             downstream = list(exit_suffixes)
@@ -1433,39 +2050,54 @@ def _check_region_v6(
                             )
                         )
                     else:
-                        op_hazard = finite_lat * r_cyc_resid + err_cost
-                        if not math.isfinite(op_hazard):
+                        try:
+                            op_hazard = compute_op_hazard(op, r_cyc_resid)
+                        except LtcError as exc:
+                            diag = exc.diagnostic
                             diags.append(
                                 Diagnostic(
-                                    code=ErrorCode.V6_SUFFIX_NON_MONOTONE,
-                                    invariant="V6",
-                                    message=(
-                                        f"op_hazard on {op.op_name} is non-finite and cannot "
-                                        "satisfy eps_suffix monotonicity"
-                                    ),
+                                    code=diag.code,
+                                    invariant=diag.invariant,
+                                    message=diag.message,
                                     location=f"@{func_sym}:{blk.label}[{idx}]",
-                                    expected="finite op_hazard <= eps_suffix",
-                                    actual=f"op_hazard={op_hazard!r}",
+                                    expected=diag.expected,
+                                    actual=diag.actual,
                                 )
                             )
-                        else:
-                            for suffix_v in downstream:
-                                required = op_hazard + suffix_v
-                                if suffix_u < required - _V6_TOL:
-                                    diags.append(
-                                        Diagnostic(
-                                            code=ErrorCode.V6_SUFFIX_NON_MONOTONE,
-                                            invariant="V6",
-                                            message=(
-                                                f"eps_suffix on {op.op_name} violates backward "
-                                                "monotonicity "
-                                                "(eps_suffix[u] < op_hazard(u) + eps_suffix[v])"
-                                            ),
-                                            location=f"@{func_sym}:{blk.label}[{idx}]",
-                                            expected=f">= {required:.16g}",
-                                            actual=f"{suffix_u:.16g}",
-                                        )
+                            op_hazard = None
+                        if op_hazard is not None:
+                            if not math.isfinite(op_hazard):
+                                diags.append(
+                                    Diagnostic(
+                                        code=ErrorCode.V6_SUFFIX_NON_MONOTONE,
+                                        invariant="V6",
+                                        message=(
+                                            f"op_hazard on {op.op_name} is non-finite and cannot "
+                                            "satisfy eps_suffix monotonicity"
+                                        ),
+                                        location=f"@{func_sym}:{blk.label}[{idx}]",
+                                        expected="finite op_hazard <= eps_suffix",
+                                        actual=f"op_hazard={op_hazard!r}",
                                     )
+                                )
+                            else:
+                                for suffix_v in downstream:
+                                    required = op_hazard + suffix_v
+                                    if suffix_u < required - _V6_TOL:
+                                        diags.append(
+                                            Diagnostic(
+                                                code=ErrorCode.V6_SUFFIX_NON_MONOTONE,
+                                                invariant="V6",
+                                                message=(
+                                                    f"eps_suffix on {op.op_name} violates backward "
+                                                    "monotonicity "
+                                                    "(eps_suffix[u] < op_hazard(u) + eps_suffix[v])"
+                                                ),
+                                                location=f"@{func_sym}:{blk.label}[{idx}]",
+                                                expected=f">= {required:.16g}",
+                                                actual=f"{suffix_u:.16g}",
+                                            )
+                                        )
                 downstream = [suffix_u]
 
 
@@ -1592,32 +2224,9 @@ def _check_v9(
 ) -> None:
     stall = module.stall_model
 
-    k_merges_from_ir = 0
-    required_pool = 0
-    max_merge_end_cyc = 0
-
-    for func in module.functions:
-        env = _collect_func_types(func)
-        elapsed_cyc = 0
-        for op in _iter_region_ops(func.body):
-            attrs = _attr_map(op)
-            lat = _get_int_attr(attrs, "latency_cyc") or 0
-            if op.op_name == "ltc.remote_seam_merge":
-                k_merges_from_ir += 1
-                seam_d = _get_int_attr(attrs, "seam_d") or module.admitted.admitted_d
-                batch_ty = env.get(op.operands[2]) if len(op.operands) >= 3 else None
-                if isinstance(batch_ty, SeamBatchType) and batch_ty.mode == "refill":
-                    required_pool += 2 * seam_d - 1
-                else:
-                    required_pool += seam_d * (2 * seam_d - 1)
-                explicit_start = _get_int_attr(attrs, "start_cyc") or _get_int_attr(
-                    attrs, "last_merge_cyc"
-                )
-                merge_start = (
-                    max(elapsed_cyc, explicit_start) if explicit_start is not None else elapsed_cyc
-                )
-                max_merge_end_cyc = max(max_merge_end_cyc, merge_start + seam_d)
-            elapsed_cyc += lat
+    k_merges_from_ir, required_pool, max_merge_end_cyc = extract_merge_scalars(
+        module.functions, module.admitted.admitted_d
+    )
 
     if witness_k_merges is not None and k_merges_from_ir > witness_k_merges:
         diags.append(
