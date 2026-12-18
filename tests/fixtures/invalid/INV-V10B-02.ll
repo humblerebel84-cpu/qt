@@ -29,7 +29,7 @@ entry:
 
 !0 = !{!"1.0"}
 !1 = !{!"sha256:9f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e1", i32 9, i64 1000, i64 1220, i64 4100, i32 32}
-!2 = !{!"sha256:9f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e1", i32 9, i32 400, i32 14, i32 9, i32 9, i64 100000000, i32 2, double 6.400000e-03, double 3.600000e-03, !"lut_sc_grid_2d_d9", !"sha256:8a3e5624c7590c8fceaf12a84d41f0e1f28e245fef0536b6c5a9e2616c56b20c"}
+!2 = !{!"sha256:9f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e19f84c2e1", i32 9, i32 400, i32 14, i32 9, i32 9, i64 100000000, i32 2, double 6.400000e-03, double 3.600000e-03, !"lut_sc_grid_2d_d9", !"sha256:b65634f8ebc0e38eb5fe59620b10bc7188ad06a9b30bdee6703d5643b0df2f12"}
 !3 = !{!"oldest_direct", !"full_seam_batch", !"async_below_watermark", i32 200, double 9.400000e-01, double 9.620000e-01, double 8.500000e-01, double 2.500000e+04, !"depolarizing_0.25", double 2.500000e+02}
 !4 = !{!"timeout", i32 900, double 1.000000e-03, null, !"builtin.timeout_v1", !"link_0"}
 !5 = !{i32 3, i32 1, i32 2, !6, !"relocate_clean", !"bulk_edge_corner"}

@@ -68,6 +68,7 @@ Formula per op: `op_hazard = latency_cyc * 1.9e-7 + error_cost`; `eps_suffix[u] 
 | `eps_slack` | `1.0e-2 - 6.40e-3` | `3.60e-3` (`0.0036`) | `V5`: `abs((6.4e-3 + 3.6e-3) - 1.0e-2) = 0.0 <= 1e-12` |
 | `wait_hazard_det` (`timeout`) | `K=4 * W_max_cyc=900 * r_cyc=1.9e-7` | `6.84e-4` (`0.000684`) | `V9`: `6.84e-4 <= 3.60e-3` (`PASS`) |
 | `pr_any_timeout` (`d=9, pool=400`) | Admission estimator | `4.2e-4` (`0.00042`) | `4.2e-4 <= gamma_timeout (1.0e-3)` (`PASS`) |
+| `pr_any_timeout` (`d=11, pool=600`) | Admission estimator | `4.0852326563812444e-4` (`0.00040852326563812444`) | `<= gamma_timeout (1.0e-3)` (`PASS`) |
 
 **Expected Non-Monotonic Sweep Outcomes (`sweep_objective = "min_eps_wc"`):**
 - `(7, 150)` and `(7, 300)` -> `REJECT` at `hazard` (`eps_wc = 1.42e-2 > 1.0e-2`).

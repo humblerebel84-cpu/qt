@@ -388,8 +388,11 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | `V9_PREFILL_POOL_INSUFFICIENT` | `V9` | `mode == "prefill"` and `admitted_pool < K * B(d_s)` |
 | `V9_PREFILL_TTL_EXCEEDED` | `V9` | `mode == "prefill"` and `last_merge_cyc + last_merge_seam_d > T_expire_cyc` |
 | `V9_TIMEOUT_GAMMA_MISSING` | `V9` | `mode == "timeout"` and `gamma_timeout is None` |
+| `V9_TIMEOUT_WMAX_MISSING` | `V9` | `mode == "timeout"` and `W_max_cyc is None` or `W_max_cyc <= 0` |
 | `V9_TIMEOUT_HAZARD_EXCEEDS_SLACK` | `V9` | `mode == "timeout"` and `K * W_max_cyc * r_cyc_resid_wc > eps_slack` |
 | `V9_PLUGIN_GAMMA_MISSING` | `V9` | `mode == "correlated_queue_plugin"` and `gamma_stall is None` |
+| `V9_STALL_CONTEXT_MISSING` | `V9` | Required stall-model evaluator or prefill TTL context is omitted (`stall_model`, `policy`, `profile`, positive `k_merges`/`required_pool`/`max_merge_end_cyc`, or `tau_se_ns`) |
+| `V9_STALL_CONTEXT_INVALID` | `V9` | Stall context has wrong type, or a non-finite/out-of-domain value (`gamma_timeout`/`gamma_stall`/`W_max_cyc`/`tau_se_ns`/`profile.d`/`policy.watermark_pairs`/`admitted_pool`/`r_cyc_resid`/`eps_slack`/`pr_any_timeout`) |
 | `V10A_WITNESS_HASH_MISMATCH` | `V10a` | `admitted.witness_hash` (MLIR or QIR slot 11) `!= sha256(jcs(witness \ {"witness_hash"}))` |
 | `V10B_IR_HASH_MISMATCH` | `V10b` | `witness.verified_ir_hash != sha256(canonical_mlir(witness_hash=""))` |
 | `V10B_QIR_HASH_MISMATCH` | `V10b` | `witness.verified_qir_hash != sha256(jcs(qir_projection(admitted[11]="")))` |
@@ -397,7 +400,7 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | `V10C_FIELD_DRIFT` | `V10c` | Any of the 11 paired non-hash fields differs between `#ltc.admitted_contract` / `!qir.ltc.admitted[0..10]` and `witness.selected` (float tol `1e-15`), or `K_merges` / `r_cyc_resid_wc` drifts |
 | `V10C_FUNCTION_SET_MISMATCH` | `V10c` | Defined function symbol set differs between MLIR module and lowered QIR projection |
 
-**Structural-Defect Suppression Policy (ADR-014, SPEC §8):** When static verification finds any function-level CFG or SSA defect (`LTC_CFG_MALFORMED`, `LTC_UNDEFINED_BLOCK`, `LTC_DUPLICATE_SSA`, `LTC_UNDEFINED_SSA`), only CFG/SSA-dependent hazard and timeline evaluations (`V6` op/DAG-edge suffix walk, `V9` `prefill` TTL accumulation, and `V9` `timeout` wait-hazard ceiling) are suppressed for that verification pass. Module-level configuration checks (`V1`–`V5`, `V6` `ltc.schedule_verified == true`, `V9` `gamma_timeout` / `gamma_stall` non-null checks, and `V9` `prefill` `admitted_pool`) plus `V7`–`V8` continue to execute unconditionally.
+**Structural-Defect Suppression Policy (ADR-014, SPEC §8):** When static verification finds any function-level CFG or SSA defect (`LTC_CFG_MALFORMED`, `LTC_UNDEFINED_BLOCK`, `LTC_DUPLICATE_SSA`, `LTC_UNDEFINED_SSA`), only CFG/SSA-dependent hazard and timeline evaluations (`V6` op/DAG-edge suffix walk, `V9` `prefill` TTL accumulation, and `V9` `timeout` wait-hazard ceiling) are suppressed for that verification pass. Module-level configuration checks (`V1`–`V5`, `V6` `ltc.schedule_verified == true`, `V9` stall-context presence/type/domain checks for `gamma_timeout`, `gamma_stall`, `W_max_cyc`, and prefill `profile.tau_se_ns`, and `V9` `prefill` `admitted_pool`) plus `V7`–`V8` continue to execute unconditionally.
 
 ### 4.3 Default-Deny QIR Projection Codes (`qir/projector.py`)
 
@@ -423,8 +426,10 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | Code | Subsystem | Trigger Condition |
 | :--- | :--- | :--- |
 | `WITNESS_POSTCONDITION_FAILED` | `admission/witness` | Witness template `verdict != "ADMIT"` or stamped bundle fails `verify_artifacts()` |
-| `UNREGISTERED_STALL_PLUGIN` | `admission/stall_models` | `mode == "correlated_queue_plugin"` invoked with an unregistered or uncertified `plugin_id` |
+| `UNREGISTERED_STALL_PLUGIN` | `admission/stall_models` | Stall mode invoked with an unregistered/mode-incompatible `plugin_id` or a registered plugin lacking a callable handler (fail-closed) |
+| `STALL_PLUGIN_ERROR` | `admission/stall_models` | Registered stall plugin handler raises, has no evaluator-context parameters, or returns a non-`StallEvaluationResult` value (wrapped as fail-closed diagnostic) |
 | `ADMIT_PROFILE_CATALOG_MISSING` | `admission/gate` | Candidate distance `d` in `sweep_candidates` not present in host-side `profile_catalog[d]` |
+| `ADMIT_PROFILE_CATALOG_CONFLICT` | `admission/gate` | Duplicate `profile_hash` entries in a host-side profile catalog (fail-closed rejection at admission) |
 | `ADMIT_NO_FEASIBLE_CANDIDATE` | `admission/gate` | All `(d, pool)` candidates rejected across envelope, hazard, or stall stages |
 | `SIM_TIER1_AFTER_COMMIT` | `sim/fsm` | Assertion guard: Tier-1 discard attempted on slot in `MERGE_COMMITTED` or `ENTANGLED` |
 | `SIM_EPOCH_FENCE_UNALIGNED` | `sim/fence` | Assertion guard: AWG write committed outside a logical-round boundary |

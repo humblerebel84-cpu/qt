@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import cast
 
 from qt_ltc.core.errors import ErrorCode, LtcError
@@ -248,13 +249,19 @@ def _extract_ltc_tag(
         or isinstance(suffix_t[0], bool)
     ):
         raise _missing_md("!ltc.suffix must contain a single float")
+    try:
+        suffix_val = float(suffix_t[0])
+    except (OverflowError, ValueError) as exc:
+        raise _missing_md("!ltc.suffix must be a finite float") from exc
+    if not math.isfinite(suffix_val):
+        raise _missing_md("!ltc.suffix must be a finite float")
     if len(comp_t) != 1 or not isinstance(comp_t[0], int) or isinstance(comp_t[0], bool):
         raise _missing_md("!ltc.comp must contain a single integer")
 
     return QirLtcTag(
         branch=tuple(branch_vals),
         cyc=cyc_t[0],
-        suffix=float(suffix_t[0]),
+        suffix=suffix_val,
         comp=comp_t[0],
     )
 

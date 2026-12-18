@@ -7,6 +7,7 @@ from qt_ltc.core.constants import (
     ALLOWED_CLIFFORD_GATES,
     ALLOWED_MLIR_OPS,
     CFG_BRANCH_OPS,
+    compute_t_expire_cyc,
     is_valid_ltc_type,
     llvm_type_kind,
     region_carrying_op_message,
@@ -16,6 +17,7 @@ from qt_ltc.core.constants import (
 from qt_ltc.core.errors import Diagnostic, ErrorCode
 from qt_ltc.core.model import (
     AttrValue,
+    DefectEnvelope,
     FactorySlotType,
     LqubitType,
     LtcType,
@@ -24,7 +26,9 @@ from qt_ltc.core.model import (
     MlirModule,
     MlirOp,
     MlirRegion,
+    ProfileFingerprint,
     SeamBatchType,
+    TemplateEntry,
 )
 from qt_ltc.core.ssa_checks import validate_function_ssa_and_dominance
 from qt_ltc.qir.model import QirModuleBundle
@@ -84,8 +88,22 @@ def _get_int_attr(attrs: dict[str, AttrValue], key: str) -> int | None:
 def _get_float_attr(attrs: dict[str, AttrValue], key: str) -> float | None:
     val = attrs.get(key)
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
+        try:
+            fval = float(val)
+        except (OverflowError, ValueError):
+            return None
+        return fval if math.isfinite(fval) else None
     return None
+
+
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        fval = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
 
 
 def _append_required_attr_diag(
@@ -124,8 +142,11 @@ def _check_ltc_op_attrs(func_sym: str, op: MlirOp, diags: list[Diagnostic]) -> N
 
     for key in ("eps_suffix", "error_cost"):
         val = attrs.get(key)
-        if not (isinstance(val, (int, float)) and not isinstance(val, bool)):
-            _append_required_attr_diag(func_sym, op_name, key, "float", val, diags)
+        if (
+            not (isinstance(val, (int, float)) and not isinstance(val, bool))
+            or _finite_float(val) is None
+        ):
+            _append_required_attr_diag(func_sym, op_name, key, "finite float", val, diags)
 
     if op_name == "ltc.code_convert":
         for key in ("src_d", "dst_d"):
@@ -428,12 +449,70 @@ def _check_function_lowerability(
                 _check_cf_switch_op(func.sym_name, op, env, block_by_label, diags)
 
 
-def resolve_r_cyc_resid(module: MlirModule) -> tuple[float | None, tuple[Diagnostic, ...]]:
-    """Validate ltc.active_patches / ltc.resid_tmpl_id and compute non-circular r_cyc_resid.
+def validate_resid_template(
+    entries: tuple[TemplateEntry, ...],
+    envelope: DefectEnvelope,
+    profile: ProfileFingerprint,
+    resid_tmpl_id: int,
+) -> tuple[float | None, tuple[Diagnostic, ...]]:
+    """Validate residual template binding and return its conservative p_cyc_resid value.
 
-    Uses max(p_cyc) across any matching template_lut entries as a conservative fail-safe
-    when duplicate IDs are present, while reporting V2_DUPLICATE_TEMPLATE_ID separately.
+    Uses max(p_cyc) across any matching template_lut entries when duplicate IDs are present.
     """
+    diags: list[Diagnostic] = []
+    matching = [entry for entry in entries if entry.id == resid_tmpl_id]
+    if not matching:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.V2_UNKNOWN_RESID_TMPL,
+                invariant="V2",
+                message=f"ltc.resid_tmpl_id={resid_tmpl_id} does not exist in template_lut",
+                location="module.ltc.resid_tmpl_id",
+                expected="valid id in template_lut",
+                actual=str(resid_tmpl_id),
+            )
+        )
+        return None, tuple(diags)
+
+    if envelope.k_resid == 0:
+        if resid_tmpl_id != 0 or any(e.d_eff != profile.d or e.kind != "clean" for e in matching):
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V2_INVALID_RESID_TMPL,
+                    invariant="V2",
+                    message=(
+                        "When k_resid == 0, ltc.resid_tmpl_id must be 0 pointing to clean "
+                        f"template with d_eff == {profile.d}"
+                    ),
+                    location="module.ltc.resid_tmpl_id",
+                    expected=f"id=0, kind='clean', d_eff={profile.d}",
+                    actual=str(resid_tmpl_id),
+                )
+            )
+    elif resid_tmpl_id == 0 or any(e.d_eff >= profile.d or e.kind == "clean" for e in matching):
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.V2_INVALID_RESID_TMPL,
+                invariant="V2",
+                message=(
+                    "When k_resid > 0, ltc.resid_tmpl_id must be non-zero pointing to degraded "
+                    f"template with d_eff < {profile.d} and kind != 'clean'"
+                ),
+                location="module.ltc.resid_tmpl_id",
+                expected=f"id!=0, kind!='clean', d_eff<{profile.d}",
+                actual=str(resid_tmpl_id),
+            )
+        )
+
+    matching_p_cycs = [_finite_float(e.p_cyc) for e in matching]
+    if any(p_cyc is None or p_cyc <= 0.0 or p_cyc > 1.0 for p_cyc in matching_p_cycs):
+        return None, tuple(diags)
+
+    return max(p_cyc for p_cyc in matching_p_cycs if p_cyc is not None), tuple(diags)
+
+
+def resolve_r_cyc_resid(module: MlirModule) -> tuple[float | None, tuple[Diagnostic, ...]]:
+    """Validate ltc.active_patches / ltc.resid_tmpl_id and compute non-circular r_cyc_resid."""
     diags: list[Diagnostic] = []
     if module.active_patches <= 0:
         diags.append(
@@ -447,60 +526,31 @@ def resolve_r_cyc_resid(module: MlirModule) -> tuple[float | None, tuple[Diagnos
             )
         )
 
-    matching = [entry for entry in module.template_lut if entry.id == module.resid_tmpl_id]
-    if not matching:
+    p_cyc_resid, resid_diags = validate_resid_template(
+        module.template_lut,
+        module.envelope,
+        module.profile,
+        module.resid_tmpl_id,
+    )
+    diags.extend(resid_diags)
+    if module.active_patches <= 0 or p_cyc_resid is None:
+        return None, tuple(diags)
+
+    rate = _finite_float(module.active_patches)
+    scaled = None if rate is None else _finite_float(rate * p_cyc_resid)
+    if scaled is None:
         diags.append(
             Diagnostic(
-                code=ErrorCode.V2_UNKNOWN_RESID_TMPL,
+                code=ErrorCode.V2_INVALID_P_CYC,
                 invariant="V2",
-                message=f"ltc.resid_tmpl_id={module.resid_tmpl_id} does not exist in template_lut",
-                location="module.ltc.resid_tmpl_id",
-                expected="valid id in template_lut",
-                actual=str(module.resid_tmpl_id),
+                message="Derived r_cyc_resid is non-finite",
+                location="template_lut.resid_tmpl_id.p_cyc",
+                expected="finite",
+                actual=str(module.active_patches),
             )
         )
         return None, tuple(diags)
-
-    if module.envelope.k_resid == 0:
-        if module.resid_tmpl_id != 0 or any(
-            e.d_eff != module.profile.d or e.kind != "clean" for e in matching
-        ):
-            diags.append(
-                Diagnostic(
-                    code=ErrorCode.V2_INVALID_RESID_TMPL,
-                    invariant="V2",
-                    message=(
-                        "When k_resid == 0, ltc.resid_tmpl_id must be 0 pointing to clean "
-                        f"template with d_eff == {module.profile.d}"
-                    ),
-                    location="module.ltc.resid_tmpl_id",
-                    expected=f"id=0, kind='clean', d_eff={module.profile.d}",
-                    actual=str(module.resid_tmpl_id),
-                )
-            )
-    elif module.resid_tmpl_id == 0 or any(
-        e.d_eff >= module.profile.d or e.kind == "clean" for e in matching
-    ):
-        diags.append(
-            Diagnostic(
-                code=ErrorCode.V2_INVALID_RESID_TMPL,
-                invariant="V2",
-                message=(
-                    "When k_resid > 0, ltc.resid_tmpl_id must be non-zero pointing to degraded "
-                    f"template with d_eff < {module.profile.d} and kind != 'clean'"
-                ),
-                location="module.ltc.resid_tmpl_id",
-                expected=f"id!=0, kind!='clean', d_eff<{module.profile.d}",
-                actual=str(module.resid_tmpl_id),
-            )
-        )
-
-    if module.active_patches <= 0 or any(
-        not math.isfinite(e.p_cyc) or e.p_cyc <= 0.0 or e.p_cyc > 1.0 for e in matching
-    ):
-        return None, tuple(diags)
-
-    return float(module.active_patches) * max(e.p_cyc for e in matching), tuple(diags)
+    return scaled, tuple(diags)
 
 
 def compute_r_cyc_resid_rate(module: MlirModule) -> float | None:
@@ -581,8 +631,13 @@ def _check_v1(
             )
 
 
-def _check_v2(module: MlirModule, diags: list[Diagnostic]) -> None:
-    if not module.profile.t_dec_table:
+def validate_template_lut(
+    entries: tuple[TemplateEntry, ...],
+    profile: ProfileFingerprint,
+) -> tuple[Diagnostic, ...]:
+    """Validate V2 template LUT coverage, domains, and clean-baseline floors."""
+    diags: list[Diagnostic] = []
+    if not profile.t_dec_table:
         diags.append(
             Diagnostic(
                 code=ErrorCode.V2_DEFF_BELOW_FLOOR,
@@ -590,14 +645,14 @@ def _check_v2(module: MlirModule, diags: list[Diagnostic]) -> None:
                 message="profile.t_dec_table must not be empty",
             )
         )
-        return
+        return tuple(diags)
 
-    min_table_d = min(row.d_clean for row in module.profile.t_dec_table)
+    min_table_d = min(row.d_clean for row in profile.t_dec_table)
     d_floor = max(3, min_table_d)
 
     seen_ids: set[int] = set()
     reported_dup_ids: set[int] = set()
-    for tmpl in module.template_lut:
+    for tmpl in entries:
         if tmpl.id in seen_ids and tmpl.id not in reported_dup_ids:
             reported_dup_ids.add(tmpl.id)
             diags.append(
@@ -610,7 +665,8 @@ def _check_v2(module: MlirModule, diags: list[Diagnostic]) -> None:
                 )
             )
         seen_ids.add(tmpl.id)
-        if tmpl.w_cut <= 0:
+        w_cut_value: object = tmpl.w_cut
+        if isinstance(w_cut_value, bool) or not isinstance(w_cut_value, int) or w_cut_value <= 0:
             diags.append(
                 Diagnostic(
                     code=ErrorCode.V2_INVALID_WCUT,
@@ -618,10 +674,11 @@ def _check_v2(module: MlirModule, diags: list[Diagnostic]) -> None:
                     message=f"Template id={tmpl.id} ({tmpl.kind}) has non-positive w_cut",
                     location=f"template_lut[{tmpl.id}]",
                     expected="> 0",
-                    actual=str(tmpl.w_cut),
+                    actual=str(w_cut_value),
                 )
             )
-        if not math.isfinite(tmpl.p_cyc) or tmpl.p_cyc <= 0.0 or tmpl.p_cyc > 1.0:
+        p_cyc = _finite_float(tmpl.p_cyc)
+        if p_cyc is None or p_cyc <= 0.0 or p_cyc > 1.0:
             diags.append(
                 Diagnostic(
                     code=ErrorCode.V2_INVALID_P_CYC,
@@ -632,7 +689,8 @@ def _check_v2(module: MlirModule, diags: list[Diagnostic]) -> None:
                     actual=str(tmpl.p_cyc),
                 )
             )
-        if not math.isfinite(tmpl.d_eps_drop) or tmpl.d_eps_drop < 0.0 or tmpl.d_eps_drop > 1.0:
+        d_eps_drop = _finite_float(tmpl.d_eps_drop)
+        if d_eps_drop is None or d_eps_drop < 0.0 or d_eps_drop > 1.0:
             diags.append(
                 Diagnostic(
                     code=ErrorCode.V2_INVALID_D_EPS_DROP,
@@ -670,7 +728,7 @@ def _check_v2(module: MlirModule, diags: list[Diagnostic]) -> None:
             )
             continue
 
-        floor_rows = [r for r in module.profile.t_dec_table if r.d_clean <= tmpl.d_eff]
+        floor_rows = [r for r in profile.t_dec_table if r.d_clean <= tmpl.d_eff]
         baseline_row = max(floor_rows, key=lambda r: r.d_clean)
         if tmpl.t_dec_ns >= 0 and tmpl.t_dec_ns < baseline_row.t_dec_ns:
             diags.append(
@@ -686,11 +744,22 @@ def _check_v2(module: MlirModule, diags: list[Diagnostic]) -> None:
                     actual=str(tmpl.t_dec_ns),
                 )
             )
+    return tuple(diags)
+
+
+def _check_v2(module: MlirModule, diags: list[Diagnostic]) -> None:
+    diags.extend(validate_template_lut(module.template_lut, module.profile))
 
 
 def _check_v3(module: MlirModule, diags: list[Diagnostic]) -> None:
     p = module.profile
-    if p.tau_se_ns <= 0 or not module.template_lut:
+    tau_se_valid = (
+        isinstance(p.tau_se_ns, int)
+        and not isinstance(p.tau_se_ns, bool)
+        and _finite_float(p.tau_se_ns) is not None
+        and p.tau_se_ns > 0
+    )
+    if not tau_se_valid or not module.template_lut:
         diags.append(
             Diagnostic(
                 code=ErrorCode.V3_DBUF_UNDERPROVISIONED,
@@ -758,25 +827,45 @@ def _check_v4(module: MlirModule, diags: list[Diagnostic]) -> None:
 
 
 def _check_v5(module: MlirModule, diags: list[Diagnostic]) -> None:
-    total = module.admitted.eps_wc + module.admitted.eps_slack
-    if abs(total - module.budget.eps_max) > _V5_TOL:
+    eps_wc = module.admitted.eps_wc
+    eps_slack = module.admitted.eps_slack
+    eps_max = module.budget.eps_max
+    finite_wc = _finite_float(eps_wc)
+    finite_slack = _finite_float(eps_slack)
+    finite_max = _finite_float(eps_max)
+    if finite_wc is None or finite_slack is None or finite_max is None:
         diags.append(
             Diagnostic(
                 code=ErrorCode.V5_BUDGET_NOT_CONSERVED,
                 invariant="V5",
-                message="abs((eps_wc + eps_slack) - eps_max) exceeds 1e-12",
-                expected=f"{module.budget.eps_max:.16g}",
-                actual=f"{total:.16g}",
+                message=(
+                    "Budget fields admitted.eps_wc, admitted.eps_slack, and "
+                    "budget.eps_max must be finite"
+                ),
+                expected="finite floats",
+                actual=f"eps_wc={eps_wc!r}, eps_slack={eps_slack!r}, eps_max={eps_max!r}",
             )
         )
-    if module.admitted.eps_slack < 0.0:
+    else:
+        total = finite_wc + finite_slack
+        if abs(total - finite_max) > _V5_TOL:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V5_BUDGET_NOT_CONSERVED,
+                    invariant="V5",
+                    message="abs((eps_wc + eps_slack) - eps_max) exceeds 1e-12",
+                    expected=f"{finite_max:.16g}",
+                    actual=f"{total:.16g}",
+                )
+            )
+    if finite_slack is not None and finite_slack < 0.0:
         diags.append(
             Diagnostic(
                 code=ErrorCode.V5_NEGATIVE_SLACK,
                 invariant="V5",
                 message="admitted.eps_slack must be non-negative",
                 expected=">= 0.0",
-                actual=f"{module.admitted.eps_slack:.16g}",
+                actual=f"{finite_slack:.16g}",
             )
         )
 
@@ -1328,23 +1417,55 @@ def _check_region_v6(
                     continue
 
                 if r_cyc_resid is not None and lat is not None and err_cost is not None:
-                    op_hazard = float(lat) * r_cyc_resid + err_cost
-                    for suffix_v in downstream:
-                        required = op_hazard + suffix_v
-                        if suffix_u < required - _V6_TOL:
+                    finite_lat = _finite_float(lat)
+                    if finite_lat is None:
+                        diags.append(
+                            Diagnostic(
+                                code=ErrorCode.V6_SUFFIX_NON_MONOTONE,
+                                invariant="V6",
+                                message=(
+                                    f"latency_cyc on {op.op_name} cannot be represented as a "
+                                    "finite hazard"
+                                ),
+                                location=f"@{func_sym}:{blk.label}[{idx}]",
+                                expected="finite op_hazard <= eps_suffix",
+                                actual=f"latency_cyc={lat!r}",
+                            )
+                        )
+                    else:
+                        op_hazard = finite_lat * r_cyc_resid + err_cost
+                        if not math.isfinite(op_hazard):
                             diags.append(
                                 Diagnostic(
                                     code=ErrorCode.V6_SUFFIX_NON_MONOTONE,
                                     invariant="V6",
                                     message=(
-                                        f"eps_suffix on {op.op_name} violates backward monotonicity "
-                                        f"(eps_suffix[u] < op_hazard(u) + eps_suffix[v])"
+                                        f"op_hazard on {op.op_name} is non-finite and cannot "
+                                        "satisfy eps_suffix monotonicity"
                                     ),
                                     location=f"@{func_sym}:{blk.label}[{idx}]",
-                                    expected=f">= {required:.16g}",
-                                    actual=f"{suffix_u:.16g}",
+                                    expected="finite op_hazard <= eps_suffix",
+                                    actual=f"op_hazard={op_hazard!r}",
                                 )
                             )
+                        else:
+                            for suffix_v in downstream:
+                                required = op_hazard + suffix_v
+                                if suffix_u < required - _V6_TOL:
+                                    diags.append(
+                                        Diagnostic(
+                                            code=ErrorCode.V6_SUFFIX_NON_MONOTONE,
+                                            invariant="V6",
+                                            message=(
+                                                f"eps_suffix on {op.op_name} violates backward "
+                                                "monotonicity "
+                                                "(eps_suffix[u] < op_hazard(u) + eps_suffix[v])"
+                                            ),
+                                            location=f"@{func_sym}:{blk.label}[{idx}]",
+                                            expected=f">= {required:.16g}",
+                                            actual=f"{suffix_u:.16g}",
+                                        )
+                                    )
                 downstream = [suffix_u]
 
 
@@ -1461,16 +1582,6 @@ def _check_v8(module: MlirModule, diags: list[Diagnostic]) -> None:
                 )
 
 
-def _compute_t_expire_cyc(module: MlirModule) -> int:
-    policy = module.policy
-    tau_se_ns = module.profile.tau_se_ns
-    tau_coh_cyc = (policy.tau_coh_us * 1000.0) / float(tau_se_ns)
-    ratio = (policy.f0_nominal - 0.25) / (policy.f_discard - 0.25)
-    if ratio <= 1.0:
-        return 0
-    return math.floor(tau_coh_cyc * math.log(ratio))
-
-
 def _check_v9(
     module: MlirModule,
     r_cyc_resid: float | None,
@@ -1536,8 +1647,51 @@ def _check_v9(
                     actual=str(module.admitted.admitted_pool),
                 )
             )
-        t_expire_cyc = _compute_t_expire_cyc(module)
-        if not skip_cfg_hazard and k_merges_from_ir > 0 and max_merge_end_cyc > t_expire_cyc:
+        t_expire_cyc: int | None = None
+        tau_se_ns = module.profile.tau_se_ns
+        tau_se_valid = (
+            isinstance(tau_se_ns, int)
+            and not isinstance(tau_se_ns, bool)
+            and _finite_float(tau_se_ns) is not None
+            and tau_se_ns > 0
+        )
+        if tau_se_valid:
+            t_expire_cyc = compute_t_expire_cyc(module.policy, tau_se_ns)
+            if t_expire_cyc is None:
+                policy = module.policy
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.V9_PREFILL_TTL_EXCEEDED,
+                        invariant="V9",
+                        message=(
+                            "Invalid policy parameters for comm-buffer T_expire_cyc calculation"
+                        ),
+                        location="module.ltc.policy",
+                        expected=("tau_coh_us > 0, f0_nominal > 0.25, f_discard > 0.25, finite"),
+                        actual=(
+                            f"tau_coh_us={getattr(policy, 'tau_coh_us', None)!r}, "
+                            f"f0_nominal={getattr(policy, 'f0_nominal', None)!r}, "
+                            f"f_discard={getattr(policy, 'f_discard', None)!r}"
+                        ),
+                    )
+                )
+        else:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                    invariant="V9",
+                    message="profile.tau_se_ns must be a positive integer for prefill TTL evaluation",
+                    location="profile.tau_se_ns",
+                    expected="positive int",
+                    actual=repr(tau_se_ns),
+                )
+            )
+        if (
+            not skip_cfg_hazard
+            and k_merges_from_ir > 0
+            and t_expire_cyc is not None
+            and max_merge_end_cyc > t_expire_cyc
+        ):
             diags.append(
                 Diagnostic(
                     code=ErrorCode.V9_PREFILL_TTL_EXCEEDED,
@@ -1551,7 +1705,8 @@ def _check_v9(
                 )
             )
     elif stall.mode == "timeout":
-        if stall.gamma_timeout is None:
+        gamma_timeout = stall.gamma_timeout
+        if gamma_timeout is None:
             diags.append(
                 Diagnostic(
                     code=ErrorCode.V9_TIMEOUT_GAMMA_MISSING,
@@ -1559,26 +1714,150 @@ def _check_v9(
                     message="stall_model.gamma_timeout must not be null/none in timeout mode",
                 )
             )
-        if not skip_cfg_hazard and stall.W_max_cyc is not None and r_cyc_resid is not None:
-            wait_hazard = float(k_effective * stall.W_max_cyc) * r_cyc_resid
-            if wait_hazard > module.admitted.eps_slack + _V6_TOL:
+        else:
+            finite_gamma = _finite_float(gamma_timeout)
+            if finite_gamma is None or finite_gamma <= 0.0:
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                        invariant="V9",
+                        message=(
+                            "stall_model.gamma_timeout must be finite and > 0 in timeout mode"
+                        ),
+                        location="stall_model.gamma_timeout",
+                        expected="finite > 0",
+                        actual=repr(gamma_timeout),
+                    )
+                )
+        w_max_cyc = stall.W_max_cyc
+        valid_w_max_cyc: int | None = None
+        if w_max_cyc is None:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V9_TIMEOUT_WMAX_MISSING,
+                    invariant="V9",
+                    message="stall_model.W_max_cyc must be a positive integer in timeout mode",
+                    expected="> 0",
+                    actual=str(w_max_cyc),
+                )
+            )
+        elif (
+            isinstance(w_max_cyc, bool)
+            or not isinstance(w_max_cyc, int)
+            or _finite_float(w_max_cyc) is None
+        ):
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                    invariant="V9",
+                    message="stall_model.W_max_cyc must be a positive integer in timeout mode",
+                    location="stall_model.W_max_cyc",
+                    expected="positive int",
+                    actual=repr(w_max_cyc),
+                )
+            )
+        elif w_max_cyc <= 0:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V9_TIMEOUT_WMAX_MISSING,
+                    invariant="V9",
+                    message="stall_model.W_max_cyc must be a positive integer in timeout mode",
+                    expected="> 0",
+                    actual=str(w_max_cyc),
+                )
+            )
+        else:
+            valid_w_max_cyc = int(w_max_cyc)
+
+        finite_slack = _finite_float(module.admitted.eps_slack)
+        if finite_slack is None:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                    invariant="V9",
+                    message="admitted.eps_slack must be finite for timeout hazard evaluation",
+                    location="admitted.eps_slack",
+                    expected="finite",
+                    actual=repr(module.admitted.eps_slack),
+                )
+            )
+        finite_r_cyc = None if r_cyc_resid is None else _finite_float(r_cyc_resid)
+        if r_cyc_resid is not None and (finite_r_cyc is None or finite_r_cyc < 0.0):
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                    invariant="V9",
+                    message=(
+                        "Derived r_cyc_resid must be finite and non-negative for timeout "
+                        "hazard evaluation"
+                    ),
+                    location="admitted.r_cyc_resid",
+                    expected="finite >= 0",
+                    actual=repr(r_cyc_resid),
+                )
+            )
+            finite_r_cyc = None
+
+        if (
+            not skip_cfg_hazard
+            and valid_w_max_cyc is not None
+            and finite_slack is not None
+            and finite_r_cyc is not None
+        ):
+            k_effective_float = _finite_float(k_effective)
+            w_max_float = _finite_float(valid_w_max_cyc)
+            wait_hazard = (
+                None
+                if k_effective_float is None or w_max_float is None
+                else _finite_float(k_effective_float * w_max_float * finite_r_cyc)
+            )
+            if wait_hazard is None:
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                        invariant="V9",
+                        message="Deterministic timeout wait hazard is non-finite",
+                        location="admitted.r_cyc_resid",
+                        expected="finite",
+                        actual=repr(r_cyc_resid),
+                    )
+                )
+            elif wait_hazard > finite_slack + _V6_TOL:
                 diags.append(
                     Diagnostic(
                         code=ErrorCode.V9_TIMEOUT_HAZARD_EXCEEDS_SLACK,
                         invariant="V9",
                         message="Deterministic timeout wait hazard K * W_max_cyc * r_cyc exceeds eps_slack",
-                        expected=f"<= {module.admitted.eps_slack:.16g}",
+                        expected=f"<= {finite_slack:.16g}",
                         actual=f"{wait_hazard:.16g}",
                     )
                 )
-    elif stall.mode == "correlated_queue_plugin" and stall.gamma_stall is None:
-        diags.append(
-            Diagnostic(
-                code=ErrorCode.V9_PLUGIN_GAMMA_MISSING,
-                invariant="V9",
-                message="stall_model.gamma_stall must not be null/none in correlated_queue_plugin mode",
+    elif stall.mode == "correlated_queue_plugin":
+        gamma_stall = stall.gamma_stall
+        if gamma_stall is None:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V9_PLUGIN_GAMMA_MISSING,
+                    invariant="V9",
+                    message="stall_model.gamma_stall must not be null/none in correlated_queue_plugin mode",
+                )
             )
-        )
+        else:
+            finite_gamma_stall = _finite_float(gamma_stall)
+            if finite_gamma_stall is None or finite_gamma_stall <= 0.0:
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                        invariant="V9",
+                        message=(
+                            "stall_model.gamma_stall must be finite and > 0 in "
+                            "correlated_queue_plugin mode"
+                        ),
+                        location="stall_model.gamma_stall",
+                        expected="finite > 0",
+                        actual=repr(gamma_stall),
+                    )
+                )
 
 
 def check_static_invariants(

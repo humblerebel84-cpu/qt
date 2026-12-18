@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Literal, cast
 
 from qt_ltc.core.constants import (
@@ -936,7 +937,7 @@ class _MlirParser:
                 self._advance()
                 ty_tok = self._expect(TokenKind.IDENT)
                 if ty_tok.value == "f64":
-                    val = float(val)
+                    val = _as_finite_float(val, "attribute", "@op")
                 elif ty_tok.value not in ("i1", "i32", "i64"):
                     raise self._err(f"Unsupported integer attr type {ty_tok.value!r}", ty_tok)
             return val
@@ -1108,10 +1109,25 @@ def _opt_int(fields: dict[str, AttrValue], key: str, ctx: str) -> int | None:
     )
 
 
+def _as_finite_float(val: object, key: str, ctx: str) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        try:
+            fval = float(val)
+        except (OverflowError, ValueError):
+            fval = math.nan
+        if math.isfinite(fval):
+            return fval
+    raise LtcError.create(
+        ErrorCode.PARSE_MLIR_SYNTAX,
+        "PARSE_MLIR",
+        f"Field {key!r} in {ctx} must be a finite float",
+    )
+
+
 def _req_float(fields: dict[str, AttrValue], key: str, ctx: str) -> float:
     val = fields.get(key)
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
+        return _as_finite_float(val, key, ctx)
     raise LtcError.create(
         ErrorCode.PARSE_MLIR_SYNTAX,
         "PARSE_MLIR",
@@ -1130,7 +1146,7 @@ def _opt_float(fields: dict[str, AttrValue], key: str, ctx: str) -> float | None
     if val is None:
         return None
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
+        return _as_finite_float(val, key, ctx)
     raise LtcError.create(
         ErrorCode.PARSE_MLIR_SYNTAX,
         "PARSE_MLIR",

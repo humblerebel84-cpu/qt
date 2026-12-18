@@ -59,7 +59,7 @@ def test_golden_ll_projects_and_validates_against_qir_projection_schema() -> Non
 
     assert (
         bundle.stamped_witness_hash
-        == "sha256:8a3e5624c7590c8fceaf12a84d41f0e1f28e245fef0536b6c5a9e2616c56b20c"
+        == "sha256:b65634f8ebc0e38eb5fe59620b10bc7188ad06a9b30bdee6703d5643b0df2f12"
     )
     assert len(bundle.admitted_tuple) == 12
     admitted = bundle.projection.module_metadata["admitted"]
@@ -194,7 +194,7 @@ def test_det_eq_08_allowlisted_hints_and_nsw_nuw_strip_identically() -> None:
 def test_det_eq_09_stamped_vs_unstamped_admitted_slot_11_yields_identical_hash() -> None:
     base = _load_valid_ll()
     unstamped = base.replace(
-        "sha256:8a3e5624c7590c8fceaf12a84d41f0e1f28e245fef0536b6c5a9e2616c56b20c",
+        "sha256:b65634f8ebc0e38eb5fe59620b10bc7188ad06a9b30bdee6703d5643b0df2f12",
         "",
     )
     assert compute_verified_qir_hash(base) == compute_verified_qir_hash(unstamped)

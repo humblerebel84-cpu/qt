@@ -114,6 +114,10 @@ def _extract_witness_k_merges(witness: Mapping[str, JsonValue] | None) -> int | 
     return None
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is not permitted")
+
+
 def verify_parsed(
     module: MlirModule,
     *,
@@ -160,11 +164,15 @@ def verify_parsed(
     computed_witness_hash: str | None = None
 
     if witness is not None:
-        wit_outcome = check_witness_invariants(module, witness, qir_bundle=qir_bundle)
-        diags.extend(wit_outcome.diagnostics)
-        computed_ir_hash = wit_outcome.computed_ir_hash
-        computed_qir_hash = wit_outcome.computed_qir_hash
-        computed_witness_hash = wit_outcome.computed_witness_hash
+        try:
+            wit_outcome = check_witness_invariants(module, witness, qir_bundle=qir_bundle)
+        except LtcError as exc:
+            diags.extend(exc.diagnostics)
+        else:
+            diags.extend(wit_outcome.diagnostics)
+            computed_ir_hash = wit_outcome.computed_ir_hash
+            computed_qir_hash = wit_outcome.computed_qir_hash
+            computed_witness_hash = wit_outcome.computed_witness_hash
 
     return VerificationResult(
         passed=len(diags) == 0,
@@ -198,8 +206,8 @@ def verify_artifacts(
     witness_obj: Mapping[str, JsonValue] | None = None
     if witness_text is not None:
         try:
-            loaded: Any = json.loads(witness_text)
-        except json.JSONDecodeError as exc:
+            loaded: Any = json.loads(witness_text, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             return VerificationResult(
                 passed=False,
                 diagnostics=(
