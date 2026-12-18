@@ -382,6 +382,8 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | `V5_NEGATIVE_SLACK` | `V5` | `eps_slack < 0.0` |
 | `V6_SCHEDULE_UNVERIFIED` | `V6` | `ltc.schedule_verified != true` or an op is missing `eps_suffix` |
 | `V6_SUFFIX_NON_MONOTONE` | `V6` | For DAG edge `u -> v`, `eps_suffix[u] < op_hazard(u, k_resid) + eps_suffix[v] - 1e-15` |
+| `V3_DBUF_TOO_SMALL` | `admission/pass_hazard` | Candidate `d_buf_cyc < envelope_result.required_d_buf_cyc` (Pass 3 candidate override below required buffer depth) |
+| `V5_BUDGET_EXCEEDED` | `admission/pass_hazard` | Synthesized `eps_slack = budget.eps_max - eps_wc < 0.0` |
 | `V7_PATCH_TYPE_MISMATCH` | `V7` | `ltc.remote_seam_merge` operands differ in `family`, `d`, or `orient` |
 | `V7_SEAM_BATCH_TOO_SMALL` | `V7` | `batch_size < seam_d * (2*seam_d - 1)` (`full_batch`) or `< 2*seam_d - 1` (`refill`) |
 | `V8_SLOT_LINEARITY_VIOLATION` | `V8` | Any `!ltc.factory_slot` or `!ltc.seam_batch` SSA value has use-count `> 1` |
@@ -401,6 +403,8 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | `V10C_FUNCTION_SET_MISMATCH` | `V10c` | Defined function symbol set differs between MLIR module and lowered QIR projection |
 
 **Structural-Defect Suppression Policy (ADR-014, SPEC §8):** When static verification finds any function-level CFG or SSA defect (`LTC_CFG_MALFORMED`, `LTC_UNDEFINED_BLOCK`, `LTC_DUPLICATE_SSA`, `LTC_UNDEFINED_SSA`), only CFG/SSA-dependent hazard and timeline evaluations (`V6` op/DAG-edge suffix walk, `V9` `prefill` TTL accumulation, and `V9` `timeout` wait-hazard ceiling) are suppressed for that verification pass. Module-level configuration checks (`V1`–`V5`, `V6` `ltc.schedule_verified == true`, `V9` stall-context presence/type/domain checks for `gamma_timeout`, `gamma_stall`, `W_max_cyc`, and prefill `profile.tau_se_ns`, and `V9` `prefill` `admitted_pool`) plus `V7`–`V8` continue to execute unconditionally.
+
+> **v0.2 caveat:** `_check_v6`'s `1e-15` suffix-monotonicity tolerance is absolute rather than relative. It should be revisited if `p_cyc` drops below `~1e-11` in practice.
 
 ### 4.3 Default-Deny QIR Projection Codes (`qir/projector.py`)
 
@@ -430,6 +434,7 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | `STALL_PLUGIN_ERROR` | `admission/stall_models` | Registered stall plugin handler raises, has no evaluator-context parameters, or returns a non-`StallEvaluationResult` value (wrapped as fail-closed diagnostic) |
 | `ADMIT_PROFILE_CATALOG_MISSING` | `admission/gate` | Candidate distance `d` in `sweep_candidates` not present in host-side `profile_catalog[d]` |
 | `ADMIT_PROFILE_CATALOG_CONFLICT` | `admission/gate` | Duplicate `profile_hash` entries in a host-side profile catalog (fail-closed rejection at admission) |
+| `ADMIT_UNBOUNDED_CFG_CYCLE` | `admission/pass_hazard` | Syntactically valid CFG containing a reachable cycle with unbounded timing/hazard (distinct from `LTC_CFG_MALFORMED`, which covers malformed CFG structure) |
 | `ADMIT_NO_FEASIBLE_CANDIDATE` | `admission/gate` | All `(d, pool)` candidates rejected across envelope, hazard, or stall stages |
 | `SIM_TIER1_AFTER_COMMIT` | `sim/fsm` | Assertion guard: Tier-1 discard attempted on slot in `MERGE_COMMITTED` or `ENTANGLED` |
 | `SIM_EPOCH_FENCE_UNALIGNED` | `sim/fence` | Assertion guard: AWG write committed outside a logical-round boundary |

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from qt_ltc.admission.pass_envelope import run_pass_envelope
+from qt_ltc.admission.pass_hazard import run_pass_hazard, stamp_eps_suffix
 from qt_ltc.admission.pipeline import (
     EnvelopeSynthResult,
     HazardVerifyResult,
@@ -35,5 +36,7 @@ __all__ = [
     "evaluate_stall_model",
     "evaluate_timeout_stall",
     "run_pass_envelope",
+    "run_pass_hazard",
+    "stamp_eps_suffix",
     "validate_stall_model",
 ]
