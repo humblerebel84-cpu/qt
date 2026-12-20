@@ -1,0 +1,12 @@
+{
+  "select": "oldest_direct",
+  "batch_commit": "full_seam_batch",
+  "distill_trigger": "async_below_watermark",
+  "watermark_pairs": 200,
+  "f0_nominal": 0.94,
+  "f_cross": 0.962,
+  "f_discard": 0.85,
+  "tau_coh_us": 25000.0,
+  "decay_model": "depolarizing_0.25",
+  "link_rate_hz": 250.0
+}
