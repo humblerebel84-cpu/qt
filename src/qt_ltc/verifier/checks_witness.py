@@ -4,13 +4,17 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from qt_ltc.core.constants import compute_t_expire_cyc
 from qt_ltc.core.errors import Diagnostic, ErrorCode
 from qt_ltc.core.jcs_hash import JsonValue, compute_witness_hash, sha256_jcs
 from qt_ltc.core.mlir_printer import compute_verified_ir_hash
 from qt_ltc.core.model import MlirModule
 from qt_ltc.qir.model import QirModuleBundle
 from qt_ltc.qir.projector import projection_to_dict
-from qt_ltc.verifier.checks_static import compute_r_cyc_resid_rate
+from qt_ltc.verifier.checks_static import (
+    compute_r_cyc_resid_rate,
+    extract_merge_scalars,
+)
 
 _V10C_FLOAT_TOL = 1e-15
 
@@ -69,7 +73,7 @@ def _dedup_diagnostics(diags: list[Diagnostic]) -> tuple[Diagnostic, ...]:
     return tuple(merged[k] for k in order)
 
 
-def _as_float(val: JsonValue) -> float | None:
+def _as_float(val: object) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         try:
             fval = float(val)
@@ -77,6 +81,40 @@ def _as_float(val: JsonValue) -> float | None:
             return None
         return fval if math.isfinite(fval) else None
     return None
+
+
+def _is_plain_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _float_values_match(auth_val: object, witness_val: object) -> bool:
+    if auth_val is None or witness_val is None:
+        return auth_val is None and witness_val is None
+    auth_f = _as_float(auth_val)
+    witness_f = _as_float(witness_val)
+    if auth_f is None or witness_f is None:
+        return False
+    return abs(auth_f - witness_f) <= _V10C_FLOAT_TOL
+
+
+def _append_stall_verdict_drift(
+    field_name: str,
+    expected: object,
+    actual: object,
+    diags: list[Diagnostic],
+    *,
+    message: str | None = None,
+) -> None:
+    diags.append(
+        Diagnostic(
+            code=ErrorCode.V10C_FIELD_DRIFT,
+            invariant="V10c",
+            message=message or f"V10c drift on witness.selected.stall_verdict.{field_name}",
+            location=f"witness.selected.stall_verdict.{field_name}",
+            expected=str(expected),
+            actual=str(actual),
+        )
+    )
 
 
 def _check_parity_exact(
@@ -293,17 +331,34 @@ def check_witness_invariants(
 
     stall_verdict = selected.get("stall_verdict")
     computed_r_cyc = compute_r_cyc_resid_rate(module)
-    if computed_r_cyc is not None:
-        if not isinstance(stall_verdict, Mapping):
-            diags.append(
-                Diagnostic(
-                    code=ErrorCode.V10C_FIELD_DRIFT,
-                    invariant="V10c",
-                    message="Witness selected.stall_verdict record is missing",
-                    location="witness.selected.stall_verdict",
-                )
+    if not isinstance(stall_verdict, Mapping):
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.V10C_FIELD_DRIFT,
+                invariant="V10c",
+                message="Witness selected.stall_verdict record is missing",
+                location="witness.selected.stall_verdict",
             )
-        else:
+        )
+    else:
+        auth_mode = module.stall_model.mode
+        sv_mode = stall_verdict.get("mode")
+        if sv_mode != auth_mode:
+            _append_stall_verdict_drift("mode", auth_mode, sv_mode, diags)
+
+        # An ADMIT witness must carry a passing stall verdict for every mode.
+        if witness.get("verdict") == "ADMIT" and stall_verdict.get("passed") is not True:
+            _append_stall_verdict_drift(
+                "passed",
+                True,
+                stall_verdict.get("passed"),
+                diags,
+                message=("Witness stall_verdict.passed must be True in an ADMIT witness"),
+            )
+
+        if computed_r_cyc is not None and (
+            auth_mode == "timeout" or "r_cyc_resid_wc" in stall_verdict
+        ):
             _check_parity_float(
                 "stall_verdict.r_cyc_resid_wc",
                 "mlir.admitted",
@@ -311,6 +366,194 @@ def check_witness_invariants(
                 stall_verdict.get("r_cyc_resid_wc"),
                 diags,
             )
+
+        k_merges_ir, required_pool_auth, max_merge_end_auth = extract_merge_scalars(
+            module.functions,
+            module.admitted.admitted_d,
+        )
+
+        if auth_mode == "timeout":
+            gamma_auth = module.stall_model.gamma_timeout
+            gamma_wit_raw = stall_verdict.get("gamma_timeout")
+            if not _float_values_match(gamma_auth, gamma_wit_raw):
+                _append_stall_verdict_drift(
+                    "gamma_timeout",
+                    gamma_auth,
+                    gamma_wit_raw,
+                    diags,
+                )
+            w_auth = module.stall_model.W_max_cyc
+            w_wit = stall_verdict.get("W_max_cyc")
+            if not (
+                _is_plain_int(w_auth)
+                and _is_plain_int(w_wit)
+                and isinstance(w_auth, int)
+                and isinstance(w_wit, int)
+                and w_wit == w_auth
+            ):
+                _append_stall_verdict_drift("W_max_cyc", w_auth, w_wit, diags)
+
+            k_wit = stall_verdict.get("K_merges")
+            k_wit_valid = _is_plain_int(k_wit) and isinstance(k_wit, int) and k_wit >= 0
+            k_auth = max(k_merges_ir, k_wit if k_wit_valid and isinstance(k_wit, int) else 0)
+            if not k_wit_valid or not isinstance(k_wit, int) or k_wit != k_auth:
+                _append_stall_verdict_drift("K_merges", k_auth, k_wit, diags)
+
+            pr_wit = _as_float(stall_verdict.get("pr_any_timeout"))
+            gamma_auth_f = _as_float(gamma_auth)
+            if (
+                pr_wit is not None
+                and gamma_auth_f is not None
+                and pr_wit > gamma_auth_f + _V10C_FLOAT_TOL
+            ):
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.V9_TIMEOUT_HAZARD_EXCEEDS_SLACK,
+                        invariant="V9",
+                        message=(
+                            "Witness stall_verdict.pr_any_timeout exceeds authoritative "
+                            "gamma_timeout"
+                        ),
+                        location="witness.selected.stall_verdict.pr_any_timeout",
+                        expected=f"<= {gamma_auth_f:.16g}",
+                        actual=f"{pr_wit:.16g}",
+                    )
+                )
+
+            w_auth_float = _as_float(w_auth)
+            if computed_r_cyc is not None and w_auth_float is not None:
+                expected_wait = float(k_auth) * w_auth_float * computed_r_cyc
+                if math.isfinite(expected_wait):
+                    wit_wait = _as_float(stall_verdict.get("wait_hazard_det"))
+                    if wit_wait is None or abs(wit_wait - expected_wait) > _V10C_FLOAT_TOL:
+                        _append_stall_verdict_drift(
+                            "wait_hazard_det",
+                            f"{expected_wait:.16g}",
+                            stall_verdict.get("wait_hazard_det"),
+                            diags,
+                            message=(
+                                "Witness stall_verdict.wait_hazard_det drifts from "
+                                "authoritative K_merges * W_max_cyc * r_cyc_resid_wc"
+                            ),
+                        )
+                    auth_slack = _as_float(module.admitted.eps_slack)
+                    if auth_slack is not None:
+                        if wit_wait is not None and wit_wait > auth_slack + _V10C_FLOAT_TOL:
+                            diags.append(
+                                Diagnostic(
+                                    code=ErrorCode.V9_TIMEOUT_HAZARD_EXCEEDS_SLACK,
+                                    invariant="V9",
+                                    message=(
+                                        "Witness stall_verdict.wait_hazard_det exceeds "
+                                        "authoritative eps_slack"
+                                    ),
+                                    location="witness.selected.stall_verdict.wait_hazard_det",
+                                    expected=f"<= {auth_slack:.16g}",
+                                    actual=f"{wit_wait:.16g}",
+                                )
+                            )
+                        elif expected_wait > auth_slack + _V10C_FLOAT_TOL:
+                            diags.append(
+                                Diagnostic(
+                                    code=ErrorCode.V9_TIMEOUT_HAZARD_EXCEEDS_SLACK,
+                                    invariant="V9",
+                                    message=("Authoritative timeout wait hazard exceeds eps_slack"),
+                                    location="witness.selected.stall_verdict.wait_hazard_det",
+                                    expected=f"<= {auth_slack:.16g}",
+                                    actual=f"{expected_wait:.16g}",
+                                )
+                            )
+        elif auth_mode == "prefill":
+            for field_name, auth_value in (
+                ("K_merges", k_merges_ir),
+                ("required_pool", required_pool_auth),
+                ("last_merge_end_cyc", max_merge_end_auth),
+            ):
+                wit_value = stall_verdict.get(field_name)
+                if not (
+                    _is_plain_int(wit_value)
+                    and isinstance(wit_value, int)
+                    and wit_value == auth_value
+                ):
+                    _append_stall_verdict_drift(
+                        field_name,
+                        auth_value,
+                        wit_value,
+                        diags,
+                    )
+            expected_ttl = compute_t_expire_cyc(module.policy, module.profile.tau_se_ns)
+            wit_ttl = stall_verdict.get("t_expire_cyc")
+            if expected_ttl is not None and (
+                not _is_plain_int(wit_ttl)
+                or not isinstance(wit_ttl, int)
+                or wit_ttl != expected_ttl
+            ):
+                _append_stall_verdict_drift(
+                    "t_expire_cyc",
+                    expected_ttl,
+                    wit_ttl,
+                    diags,
+                )
+        elif auth_mode == "correlated_queue_plugin":
+            plugin_auth = module.stall_model.plugin_id
+            plugin_wit = stall_verdict.get("plugin_id")
+            if plugin_wit != plugin_auth:
+                _append_stall_verdict_drift(
+                    "plugin_id",
+                    plugin_auth,
+                    plugin_wit,
+                    diags,
+                )
+            gamma_stall_auth = module.stall_model.gamma_stall
+            gamma_stall_wit = stall_verdict.get("gamma_stall")
+            if not _float_values_match(gamma_stall_auth, gamma_stall_wit):
+                _append_stall_verdict_drift(
+                    "gamma_stall",
+                    gamma_stall_auth,
+                    gamma_stall_wit,
+                    diags,
+                )
+            if stall_verdict.get("soundness_certified") is not True:
+                _append_stall_verdict_drift(
+                    "soundness_certified",
+                    True,
+                    stall_verdict.get("soundness_certified"),
+                    diags,
+                    message=(
+                        "Witness stall_verdict.soundness_certified must be True for a "
+                        "correlated_queue_plugin admission"
+                    ),
+                )
+            tail_wit = _as_float(stall_verdict.get("tail_prob_upper"))
+            gamma_stall_auth_f = _as_float(gamma_stall_auth)
+            if tail_wit is None or tail_wit < 0.0 or tail_wit > 1.0:
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                        invariant="V9",
+                        message=(
+                            "Witness stall_verdict.tail_prob_upper must be a finite "
+                            "probability in [0, 1]"
+                        ),
+                        location="witness.selected.stall_verdict.tail_prob_upper",
+                        expected="finite probability in [0, 1]",
+                        actual=repr(stall_verdict.get("tail_prob_upper")),
+                    )
+                )
+            elif gamma_stall_auth_f is not None and tail_wit > gamma_stall_auth_f + _V10C_FLOAT_TOL:
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                        invariant="V9",
+                        message=(
+                            "Witness stall_verdict.tail_prob_upper exceeds authoritative "
+                            "gamma_stall"
+                        ),
+                        location="witness.selected.stall_verdict.tail_prob_upper",
+                        expected=f"<= {gamma_stall_auth_f:.16g}",
+                        actual=f"{tail_wit:.16g}",
+                    )
+                )
 
     if qir_bundle is not None:
         q = qir_bundle.admitted_tuple

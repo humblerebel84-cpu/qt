@@ -99,6 +99,20 @@ def _validate_with_schema(
     return None
 
 
+def validate_witness_bundle_schema(
+    witness: Mapping[str, JsonValue],
+    *,
+    schema_path: Path | None = None,
+) -> Diagnostic | None:
+    """Validate a witness bundle dictionary against witness_bundle.schema.json."""
+    return _validate_with_schema(
+        witness,
+        schema_name="witness_bundle.schema.json",
+        explicit_path=schema_path,
+        root_loc="witness",
+    )
+
+
 def _extract_witness_k_merges(witness: Mapping[str, JsonValue] | None) -> int | None:
     if witness is None:
         return None

@@ -80,7 +80,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - Pass 1 (`ltc-envelope-synth`), Pass 2 (`ltc-qsink-schedule` hard-capped by `D_buf_cyc` and `barrier_set`), and Pass 3 (`ltc-hazard-verify` backward `eps_suffix` pass with explicit `k_resid = 0` handling).
 - Non-monotonic `(d, pool)` sweep supporting `min_eps_wc`, `min_t_prog`, and `min_t_prog_x_eps_wc`.
 - Stall-model evaluators for `prefill` (`last_merge_cyc + last_merge_seam_d <= T_expire_cyc`) and `timeout` (`K * W_max_cyc * r_cyc_wc <= eps_slack` + `gamma_timeout` estimator), plus explicit structured rejection for unregistered `correlated_queue_plugin`.
-- CLI command: `qt-ltc admit --circuit <dag_or_stim> --catalog <catalog.json> --budget <budget.json> --policy <policy.json> --stall <stall.json> --out-dir <dir>`.
+- CLI command: `qt-ltc admit --circuit <dag.mlir> --catalog <catalog.json> --budget <budget.json> --policy <policy.json> --stall <stall.json> --out-dir <dir>` (consuming Stim-synthesized template LUTs produced by `qt-ltc synth-lut` in `--catalog`).
 
 **Exit Criteria:**
 - End-to-end CLI run on a multi-candidate sweep (`d in {7, 9, 11, 13}`) reproduces the non-monotonic interior optimum (rejecting low `d` on hazard, high `d` on `D_buf_cyc > D_hw_max_cyc`, and undersized pool on `gamma_timeout`), emits stamped `.mlir`, `.ll`, and `.witness.json`, and self-verifies `PASS` under `qt-ltc verify`.
