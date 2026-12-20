@@ -2,11 +2,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 
-from qt_ltc.core.errors import ErrorCode, LtcError, VerificationResult
+from qt_ltc.core.errors import Diagnostic, ErrorCode, LtcError, VerificationResult
+from qt_ltc.core.mlir_parser import parse_mlir
+from qt_ltc.core.model import (
+    CleanDecodeRow,
+    ErrorBudget,
+    MlirModule,
+    ProfileFingerprint,
+    RendezvousPolicy,
+    StallModel,
+    TemplateEntry,
+)
 from qt_ltc.qir.bitcode_bridge import normalize_bitcode_to_ir
 from qt_ltc.verifier.engine import verify_artifacts
 
@@ -158,6 +171,62 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="as_json",
         help="Emit structured JSON synthesis diagnostics to stdout",
+    )
+
+    admit_cmd = sub.add_parser(
+        "admit",
+        help="Run the three-pass admission sweep and emit stamped MLIR/QIR/witness outputs.",
+    )
+    admit_cmd.add_argument(
+        "--circuit",
+        required=True,
+        type=Path,
+        help="Path to an ltc v1.0 MLIR circuit DAG (.mlir)",
+    )
+    admit_cmd.add_argument(
+        "--catalog",
+        required=True,
+        type=Path,
+        help="Path to host-side profile_catalog JSON (profile + template_lut per distance)",
+    )
+    admit_cmd.add_argument(
+        "--budget",
+        required=True,
+        type=Path,
+        help="Path to error_budget JSON override",
+    )
+    admit_cmd.add_argument(
+        "--policy",
+        required=True,
+        type=Path,
+        help="Path to rendezvous_policy JSON override",
+    )
+    admit_cmd.add_argument(
+        "--stall",
+        required=True,
+        type=Path,
+        help="Path to stall_model JSON override",
+    )
+    admit_cmd.add_argument(
+        "--out-dir",
+        required=True,
+        type=Path,
+        dest="out_dir",
+        help="Output directory for stamped .mlir, .ll/.bc, and .witness.json artifacts",
+    )
+    admit_cmd.add_argument(
+        "--artifact-scope",
+        required=False,
+        choices=("mlir_only", "mlir_and_qir"),
+        default="mlir_and_qir",
+        dest="artifact_scope",
+        help="Artifact scope (default: mlir_and_qir)",
+    )
+    admit_cmd.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON admission output",
     )
     return parser
 
@@ -318,6 +387,877 @@ def _run_synth_lut(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is not permitted")
+
+
+def _schema_error(
+    message: str,
+    *,
+    location: str,
+    expected: str | None = None,
+    actual: str | None = None,
+) -> LtcError:
+    return LtcError.create(
+        ErrorCode.SCHEMA_VALIDATION_FAILED,
+        "SCHEMA",
+        message,
+        location=location,
+        expected=expected,
+        actual=actual,
+    )
+
+
+def _read_json_any(path: Path, label: str) -> Any:
+    text = _read_text_safe(path, label)
+    try:
+        return json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise _schema_error(
+            f"Malformed {label} JSON: {exc}",
+            location=str(path),
+        ) from exc
+
+
+def _read_json_object(path: Path, label: str) -> dict[str, Any]:
+    raw: Any = _read_json_any(path, label)
+    if not isinstance(raw, dict):
+        raise _schema_error(
+            f"{label} JSON top-level value must be an object",
+            location=str(path),
+            expected="object",
+            actual=type(raw).__name__,
+        )
+    return cast(dict[str, Any], raw)
+
+
+def _expect_mapping(value: object, *, location: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise _schema_error(
+            "Expected a JSON object",
+            location=location,
+            expected="object",
+            actual=type(value).__name__,
+        )
+    return cast(Mapping[str, Any], value)
+
+
+def _expect_list(value: object, *, location: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise _schema_error(
+            "Expected a JSON array",
+            location=location,
+            expected="array",
+            actual=type(value).__name__,
+        )
+    return value
+
+
+def _expect_str(value: object, *, location: str) -> str:
+    if not isinstance(value, str):
+        raise _schema_error(
+            "Expected a string",
+            location=location,
+            expected="string",
+            actual=type(value).__name__,
+        )
+    return value
+
+
+def _safe_repr(value: object) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 128:
+        return f"<int bit_length={value.bit_length()}>"
+    return repr(value)
+
+
+def _expect_int(value: object, *, location: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _schema_error(
+            "Expected an integer",
+            location=location,
+            expected="integer",
+            actual=_safe_repr(value),
+        )
+    return value
+
+
+def _expect_float(value: object, *, location: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _schema_error(
+            "Expected a number",
+            location=location,
+            expected="number",
+            actual=_safe_repr(value),
+        )
+    try:
+        fval = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise _schema_error(
+            "Number exceeds finite IEEE-754 float64 range",
+            location=location,
+            expected="finite IEEE-754 number",
+            actual=_safe_repr(value),
+        ) from exc
+    if not (fval == fval and fval not in (float("inf"), float("-inf"))):
+        raise _schema_error(
+            "Number must be finite",
+            location=location,
+            expected="finite number",
+            actual=_safe_repr(value),
+        )
+    return fval
+
+
+def _reject_unknown_keys(
+    obj: Mapping[str, Any],
+    *,
+    allowed: frozenset[str],
+    location: str,
+) -> None:
+    unknown = sorted(set(obj) - allowed)
+    if unknown:
+        raise _schema_error(
+            f"Unknown field(s) {unknown!r} in {location}",
+            location=location,
+            expected=f"subset of {sorted(allowed)}",
+            actual=repr(unknown),
+        )
+
+
+def _require_key(obj: Mapping[str, Any], key: str, *, location: str) -> Any:
+    if key not in obj:
+        raise _schema_error(
+            f"Missing required field {key!r}",
+            location=f"{location}.{key}",
+        )
+    return obj[key]
+
+
+def _unwrap_override(raw: dict[str, Any], *, key: str, location: str) -> Mapping[str, Any]:
+    if set(raw) == {key}:
+        inner = raw[key]
+        return _expect_mapping(inner, location=location)
+    return raw
+
+
+_PROFILE_KEYS = frozenset(
+    {
+        "profile_hash",
+        "machine",
+        "d",
+        "ctrl_fw",
+        "dec_fw",
+        "p_phys",
+        "tau_se_ns",
+        "t_io_ns",
+        "t_dec0_ns",
+        "D_hw_max_cyc",
+        "lambda_fault_per_cyc",
+        "n_detect_cyc",
+        "t_solve_wc_ns",
+        "barrier_set",
+        "t_dec_table",
+    }
+)
+_TEMPLATE_KEYS = frozenset({"id", "kind", "d_eff", "w_cut", "p_cyc", "d_eps_drop", "t_dec_ns"})
+
+
+def _parse_profile(raw: object, *, location: str) -> ProfileFingerprint:
+    obj = _expect_mapping(raw, location=location)
+    _reject_unknown_keys(obj, allowed=_PROFILE_KEYS, location=location)
+    raw_table = _expect_list(
+        _require_key(obj, "t_dec_table", location=location),
+        location=f"{location}.t_dec_table",
+    )
+    rows: list[CleanDecodeRow] = []
+    for idx, row_raw in enumerate(raw_table):
+        row = _expect_list(row_raw, location=f"{location}.t_dec_table[{idx}]")
+        if len(row) != 3:
+            raise _schema_error(
+                "t_dec_table row must have exactly 3 elements",
+                location=f"{location}.t_dec_table[{idx}]",
+                expected="[d_clean, w_cut_clean, t_dec_ns]",
+                actual=str(len(row)),
+            )
+        rows.append(
+            CleanDecodeRow(
+                d_clean=_expect_int(row[0], location=f"{location}.t_dec_table[{idx}][0]"),
+                w_cut_clean=_expect_int(row[1], location=f"{location}.t_dec_table[{idx}][1]"),
+                t_dec_ns=_expect_int(row[2], location=f"{location}.t_dec_table[{idx}][2]"),
+            )
+        )
+    raw_barriers = _expect_list(
+        _require_key(obj, "barrier_set", location=location),
+        location=f"{location}.barrier_set",
+    )
+    barriers = tuple(
+        _expect_str(item, location=f"{location}.barrier_set[{idx}]")
+        for idx, item in enumerate(raw_barriers)
+    )
+    return ProfileFingerprint(
+        profile_hash=_expect_str(
+            _require_key(obj, "profile_hash", location=location),
+            location=f"{location}.profile_hash",
+        ),
+        machine=_expect_str(
+            _require_key(obj, "machine", location=location),
+            location=f"{location}.machine",
+        ),
+        d=_expect_int(
+            _require_key(obj, "d", location=location),
+            location=f"{location}.d",
+        ),
+        ctrl_fw=_expect_str(
+            _require_key(obj, "ctrl_fw", location=location),
+            location=f"{location}.ctrl_fw",
+        ),
+        dec_fw=_expect_str(
+            _require_key(obj, "dec_fw", location=location),
+            location=f"{location}.dec_fw",
+        ),
+        p_phys=_expect_float(
+            _require_key(obj, "p_phys", location=location),
+            location=f"{location}.p_phys",
+        ),
+        tau_se_ns=_expect_int(
+            _require_key(obj, "tau_se_ns", location=location),
+            location=f"{location}.tau_se_ns",
+        ),
+        t_io_ns=_expect_int(
+            _require_key(obj, "t_io_ns", location=location),
+            location=f"{location}.t_io_ns",
+        ),
+        t_dec0_ns=_expect_int(
+            _require_key(obj, "t_dec0_ns", location=location),
+            location=f"{location}.t_dec0_ns",
+        ),
+        D_hw_max_cyc=_expect_int(
+            _require_key(obj, "D_hw_max_cyc", location=location),
+            location=f"{location}.D_hw_max_cyc",
+        ),
+        lambda_fault_per_cyc=_expect_float(
+            _require_key(obj, "lambda_fault_per_cyc", location=location),
+            location=f"{location}.lambda_fault_per_cyc",
+        ),
+        n_detect_cyc=_expect_int(
+            _require_key(obj, "n_detect_cyc", location=location),
+            location=f"{location}.n_detect_cyc",
+        ),
+        t_solve_wc_ns=_expect_int(
+            _require_key(obj, "t_solve_wc_ns", location=location),
+            location=f"{location}.t_solve_wc_ns",
+        ),
+        barrier_set=barriers,
+        t_dec_table=tuple(sorted(rows, key=lambda r: r.d_clean)),
+    )
+
+
+def _parse_template_entry(raw: object, *, location: str) -> TemplateEntry:
+    obj = _expect_mapping(raw, location=location)
+    _reject_unknown_keys(obj, allowed=_TEMPLATE_KEYS, location=location)
+    return TemplateEntry(
+        id=_expect_int(_require_key(obj, "id", location=location), location=f"{location}.id"),
+        kind=_expect_str(_require_key(obj, "kind", location=location), location=f"{location}.kind"),
+        d_eff=_expect_int(
+            _require_key(obj, "d_eff", location=location), location=f"{location}.d_eff"
+        ),
+        w_cut=_expect_int(
+            _require_key(obj, "w_cut", location=location), location=f"{location}.w_cut"
+        ),
+        p_cyc=_expect_float(
+            _require_key(obj, "p_cyc", location=location), location=f"{location}.p_cyc"
+        ),
+        d_eps_drop=_expect_float(
+            _require_key(obj, "d_eps_drop", location=location),
+            location=f"{location}.d_eps_drop",
+        ),
+        t_dec_ns=_expect_int(
+            _require_key(obj, "t_dec_ns", location=location),
+            location=f"{location}.t_dec_ns",
+        ),
+    )
+
+
+def _around_lut_payload(
+    obj: Mapping[str, Any],
+    *,
+    location: str,
+) -> tuple[str, tuple[TemplateEntry, ...]]:
+    sym_raw: object = obj.get("template_lut_sym")
+    lut_raw: object = obj.get("template_lut", obj.get("lut"))
+    if lut_raw is None:
+        raise _schema_error(
+            "Catalog entry requires template_lut",
+            location=f"{location}.template_lut",
+        )
+    entries_raw: object
+    if isinstance(lut_raw, Mapping):
+        lut_obj = _expect_mapping(lut_raw, location=f"{location}.template_lut")
+        _reject_unknown_keys(
+            lut_obj,
+            allowed=frozenset({"template_lut_sym", "template_lut"}),
+            location=f"{location}.template_lut",
+        )
+        if sym_raw is None:
+            sym_raw = lut_obj.get("template_lut_sym")
+        entries_raw = _require_key(lut_obj, "template_lut", location=f"{location}.template_lut")
+    else:
+        entries_raw = lut_raw
+    entries_list = _expect_list(entries_raw, location=f"{location}.template_lut")
+    entries = tuple(
+        _parse_template_entry(item, location=f"{location}.template_lut[{idx}]")
+        for idx, item in enumerate(entries_list)
+    )
+    if sym_raw is None:
+        raise _schema_error(
+            "Catalog entry requires template_lut_sym",
+            location=f"{location}.template_lut_sym",
+        )
+    sym = _expect_str(sym_raw, location=f"{location}.template_lut_sym")
+    return sym, entries
+
+
+def _parse_catalog_entry(raw: object, *, location: str) -> Any:
+    from qt_ltc.admission import CatalogEntry
+
+    obj = _expect_mapping(raw, location=location)
+    allowed = frozenset({"d", "profile", "template_lut", "template_lut_sym", "lut"})
+    _reject_unknown_keys(obj, allowed=allowed, location=location)
+    profile_raw = _require_key(obj, "profile", location=location)
+    profile = _parse_profile(profile_raw, location=f"{location}.profile")
+    if "d" in obj:
+        entry_d = _expect_int(obj["d"], location=f"{location}.d")
+        if entry_d != profile.d:
+            raise _schema_error(
+                "Catalog entry d does not match profile.d",
+                location=f"{location}.d",
+                expected=str(profile.d),
+                actual=str(entry_d),
+            )
+    sym, entries = _around_lut_payload(obj, location=location)
+    return CatalogEntry(profile=profile, template_lut=entries, template_lut_sym=sym)
+
+
+def _parse_catalog(raw: Any, *, location: str) -> Any:
+    from qt_ltc.admission import build_profile_catalog
+
+    payload: object = raw
+    if isinstance(raw, dict):
+        for wrapper in (
+            "profile_catalog",
+            "catalog",
+            "entries_by_d",
+            "entries",
+        ):
+            if (
+                wrapper in raw
+                and isinstance(raw[wrapper], (dict, list))
+                and all(k in {wrapper, "schema_version", "ltc_version"} for k in raw)
+            ):
+                payload = raw[wrapper]
+                break
+    if isinstance(payload, dict):
+        mapping: dict[int, Any] = {}
+        for key, value in payload.items():
+            try:
+                parsed_key = int(key)
+            except (TypeError, ValueError) as exc:
+                raise _schema_error(
+                    f"Catalog key {key!r} must be an integer distance",
+                    location=location,
+                    expected="integer distance key",
+                    actual=repr(key),
+                ) from exc
+            if str(parsed_key) != key:
+                raise _schema_error(
+                    f"Catalog key {key!r} must be a canonical integer distance string",
+                    location=location,
+                    expected="canonical integer key",
+                    actual=repr(key),
+                )
+            mapping[parsed_key] = _parse_catalog_entry(value, location=f"{location}[{key}]")
+        return build_profile_catalog(mapping)
+    if isinstance(payload, list):
+        entries = [
+            _parse_catalog_entry(item, location=f"{location}[{idx}]")
+            for idx, item in enumerate(payload)
+        ]
+        return build_profile_catalog(entries)
+    raise _schema_error(
+        "Catalog JSON must be an object keyed by distance or an array of entries",
+        location=location,
+        expected="object or array",
+        actual=type(payload).__name__,
+    )
+
+
+_BUDGET_KEYS = frozenset(
+    {"eps_max", "alpha_cut", "beta_fault", "sweep_objective", "sweep_candidates"}
+)
+_POLICY_KEYS = frozenset(
+    {
+        "hash",
+        "select",
+        "batch_commit",
+        "distill_trigger",
+        "watermark_pairs",
+        "f0_nominal",
+        "f_cross",
+        "f_discard",
+        "tau_coh_us",
+        "decay_model",
+        "link_rate_hz",
+    }
+)
+_STALL_KEYS = frozenset(
+    {"mode", "W_max_cyc", "gamma_timeout", "gamma_stall", "plugin_id", "contention_group"}
+)
+
+
+def _parse_budget(raw: dict[str, Any], *, base: ErrorBudget, location: str) -> ErrorBudget:
+    obj = _unwrap_override(raw, key="budget", location=location)
+    _reject_unknown_keys(obj, allowed=_BUDGET_KEYS, location=location)
+    eps_max = (
+        _expect_float(obj["eps_max"], location=f"{location}.eps_max")
+        if "eps_max" in obj
+        else base.eps_max
+    )
+    alpha_cut = (
+        _expect_float(obj["alpha_cut"], location=f"{location}.alpha_cut")
+        if "alpha_cut" in obj
+        else base.alpha_cut
+    )
+    beta_fault = (
+        _expect_float(obj["beta_fault"], location=f"{location}.beta_fault")
+        if "beta_fault" in obj
+        else base.beta_fault
+    )
+    sweep_objective: Any = base.sweep_objective
+    if "sweep_objective" in obj:
+        sweep_objective = _expect_str(
+            obj["sweep_objective"], location=f"{location}.sweep_objective"
+        )
+    sweep_candidates: tuple[tuple[int, int], ...] = base.sweep_candidates
+    if "sweep_candidates" in obj:
+        raw_candidates = _expect_list(
+            obj["sweep_candidates"], location=f"{location}.sweep_candidates"
+        )
+        parsed_candidates: list[tuple[int, int]] = []
+        for idx, pair_raw in enumerate(raw_candidates):
+            pair = _expect_list(pair_raw, location=f"{location}.sweep_candidates[{idx}]")
+            if len(pair) != 2:
+                raise _schema_error(
+                    "sweep_candidates entry must have exactly 2 elements",
+                    location=f"{location}.sweep_candidates[{idx}]",
+                    expected="[d, pool]",
+                    actual=str(len(pair)),
+                )
+            parsed_candidates.append(
+                (
+                    _expect_int(pair[0], location=f"{location}.sweep_candidates[{idx}][0]"),
+                    _expect_int(pair[1], location=f"{location}.sweep_candidates[{idx}][1]"),
+                )
+            )
+        sweep_candidates = tuple(parsed_candidates)
+    return ErrorBudget(
+        eps_max=eps_max,
+        alpha_cut=alpha_cut,
+        beta_fault=beta_fault,
+        sweep_objective=cast(Any, sweep_objective),
+        sweep_candidates=sweep_candidates,
+    )
+
+
+def _parse_policy(
+    raw: dict[str, Any], *, base: RendezvousPolicy, location: str
+) -> RendezvousPolicy:
+    obj = _unwrap_override(raw, key="policy", location=location)
+    _reject_unknown_keys(obj, allowed=_POLICY_KEYS, location=location)
+    return replace(
+        base,
+        select=(
+            cast(Any, _expect_str(obj["select"], location=f"{location}.select"))
+            if "select" in obj
+            else base.select
+        ),
+        batch_commit=(
+            cast(
+                Any,
+                _expect_str(obj["batch_commit"], location=f"{location}.batch_commit"),
+            )
+            if "batch_commit" in obj
+            else base.batch_commit
+        ),
+        distill_trigger=(
+            cast(
+                Any,
+                _expect_str(obj["distill_trigger"], location=f"{location}.distill_trigger"),
+            )
+            if "distill_trigger" in obj
+            else base.distill_trigger
+        ),
+        watermark_pairs=(
+            _expect_int(obj["watermark_pairs"], location=f"{location}.watermark_pairs")
+            if "watermark_pairs" in obj
+            else base.watermark_pairs
+        ),
+        f0_nominal=(
+            _expect_float(obj["f0_nominal"], location=f"{location}.f0_nominal")
+            if "f0_nominal" in obj
+            else base.f0_nominal
+        ),
+        f_cross=(
+            _expect_float(obj["f_cross"], location=f"{location}.f_cross")
+            if "f_cross" in obj
+            else base.f_cross
+        ),
+        f_discard=(
+            _expect_float(obj["f_discard"], location=f"{location}.f_discard")
+            if "f_discard" in obj
+            else base.f_discard
+        ),
+        tau_coh_us=(
+            _expect_float(obj["tau_coh_us"], location=f"{location}.tau_coh_us")
+            if "tau_coh_us" in obj
+            else base.tau_coh_us
+        ),
+        decay_model=(
+            cast(
+                Any,
+                _expect_str(obj["decay_model"], location=f"{location}.decay_model"),
+            )
+            if "decay_model" in obj
+            else base.decay_model
+        ),
+        link_rate_hz=(
+            _expect_float(obj["link_rate_hz"], location=f"{location}.link_rate_hz")
+            if "link_rate_hz" in obj
+            else base.link_rate_hz
+        ),
+    )
+
+
+def _parse_stall(raw: dict[str, Any], *, base: StallModel, location: str) -> StallModel:
+    obj: Mapping[str, Any] = _unwrap_override(raw, key="stall_model", location=location)
+    if set(obj) == {"stall"}:
+        obj = _expect_mapping(obj["stall"], location=location)
+    _reject_unknown_keys(obj, allowed=_STALL_KEYS, location=location)
+    w_max: Any = base.W_max_cyc
+    if "W_max_cyc" in obj:
+        raw_w = obj["W_max_cyc"]
+        w_max = None if raw_w is None else _expect_int(raw_w, location=f"{location}.W_max_cyc")
+    gamma_timeout: Any = base.gamma_timeout
+    if "gamma_timeout" in obj:
+        raw_gt = obj["gamma_timeout"]
+        gamma_timeout = (
+            None if raw_gt is None else _expect_float(raw_gt, location=f"{location}.gamma_timeout")
+        )
+    gamma_stall: Any = base.gamma_stall
+    if "gamma_stall" in obj:
+        raw_gs = obj["gamma_stall"]
+        gamma_stall = (
+            None if raw_gs is None else _expect_float(raw_gs, location=f"{location}.gamma_stall")
+        )
+    return StallModel(
+        mode=(
+            cast(Any, _expect_str(obj["mode"], location=f"{location}.mode"))
+            if "mode" in obj
+            else base.mode
+        ),
+        W_max_cyc=w_max,
+        gamma_timeout=gamma_timeout,
+        gamma_stall=gamma_stall,
+        plugin_id=(
+            _expect_str(obj["plugin_id"], location=f"{location}.plugin_id")
+            if "plugin_id" in obj
+            else base.plugin_id
+        ),
+        contention_group=(
+            _expect_str(obj["contention_group"], location=f"{location}.contention_group")
+            if "contention_group" in obj
+            else base.contention_group
+        ),
+    )
+
+
+def _emit_admit_exception(exc: LtcError, *, as_json: bool) -> int:
+    res = VerificationResult(passed=False, diagnostics=exc.diagnostics)
+    _emit_result(res, as_json=as_json)
+    if any(d.code == ErrorCode.CLI_IO_ERROR for d in exc.diagnostics):
+        return 2
+    return 1
+
+
+def _diagnostics_payload(diagnostics: Sequence[Diagnostic]) -> list[dict[str, Any]]:
+    return [
+        {
+            "code": d.code.value,
+            "invariant": d.invariant,
+            "message": d.message,
+            "location": d.location,
+            "expected": d.expected,
+            "actual": d.actual,
+        }
+        for d in diagnostics
+    ]
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Write payload through a sibling temp file; never truncate an existing target."""
+    temp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path.write_bytes(payload)
+        os.replace(temp_path, path)
+    except OSError:
+        _safe_unlink(temp_path)
+        raise
+
+
+def _write_output_file(path: Path, payload: bytes) -> None:
+    try:
+        _atomic_write_bytes(path, payload)
+    except OSError as exc:
+        raise LtcError.create(
+            ErrorCode.CLI_IO_ERROR,
+            "CLI_IO",
+            f"Failed to write admission output {path}: {exc}",
+            location=str(path),
+        ) from exc
+
+
+def _snapshot_output(path: Path) -> bytes | None:
+    """Return prior bytes for an output path, or None when it does not exist."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise LtcError.create(
+            ErrorCode.CLI_IO_ERROR,
+            "CLI_IO",
+            f"Failed to snapshot existing admission output {path}: {exc}",
+            location=str(path),
+        ) from exc
+
+
+def _restore_outputs(
+    prior: Mapping[Path, bytes | None],
+    attempted: Sequence[Path],
+) -> None:
+    """Roll attempted outputs back to their pre-run bytes (or remove new files)."""
+    for path in attempted:
+        previous = prior.get(path)
+        if previous is None:
+            _safe_unlink(path)
+            continue
+        try:
+            _atomic_write_bytes(path, previous)
+        except OSError:
+            continue
+
+
+def _nearest_existing_ancestor(path: Path) -> Path | None:
+    current = path
+    while True:
+        try:
+            if current.exists():
+                return current
+        except OSError:
+            return None
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
+def _safe_prune_empty_dirs(start: Path, anchor: Path | None) -> None:
+    """Remove empty directories created below a pre-existing anchor."""
+    current = start
+    while anchor is not None and current != anchor:
+        try:
+            current.rmdir()
+        except OSError:
+            return
+        parent = current.parent
+        if parent == current:
+            return
+        current = parent
+
+
+def _run_admit(args: argparse.Namespace) -> int:
+    from qt_ltc.admission import run_admission_gate
+
+    circuit_path: Path = args.circuit
+    catalog_path: Path = args.catalog
+    budget_path: Path = args.budget
+    policy_path: Path = args.policy
+    stall_path: Path = args.stall
+    out_dir: Path = args.out_dir
+    as_json: bool = args.as_json
+    artifact_scope = cast(Any, args.artifact_scope)
+
+    try:
+        for label, path in (
+            ("--circuit", circuit_path),
+            ("--catalog", catalog_path),
+            ("--budget", budget_path),
+            ("--policy", policy_path),
+            ("--stall", stall_path),
+        ):
+            if not path.is_file():
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    f"{label} file not found: {path}",
+                    location=str(path),
+                )
+        circuit_text = _read_text_safe(circuit_path, "--circuit")
+        catalog_raw = _read_json_any(catalog_path, "--catalog")
+        budget_raw = _read_json_object(budget_path, "--budget")
+        policy_raw = _read_json_object(policy_path, "--policy")
+        stall_raw = _read_json_object(stall_path, "--stall")
+    except LtcError as exc:
+        return _emit_admit_exception(exc, as_json=as_json)
+
+    try:
+        module: MlirModule = parse_mlir(circuit_text)
+        catalog = _parse_catalog(catalog_raw, location="catalog")
+        module = replace(
+            module,
+            budget=_parse_budget(budget_raw, base=module.budget, location="budget"),
+            policy=_parse_policy(policy_raw, base=module.policy, location="policy"),
+            stall_model=_parse_stall(stall_raw, base=module.stall_model, location="stall"),
+        )
+        result = run_admission_gate(
+            module,
+            catalog,
+            artifact_scope=artifact_scope,
+        )
+    except LtcError as exc:
+        return _emit_admit_exception(exc, as_json=as_json)
+
+    stem = circuit_path.stem or "admitted"
+    mlir_path = out_dir / f"{stem}.mlir"
+    ll_path = out_dir / f"{stem}.ll"
+    bc_path = out_dir / f"{stem}.bc"
+    witness_path = out_dir / f"{stem}.witness.json"
+    out_dir_existed = out_dir.exists()
+    out_dir_anchor = out_dir if out_dir_existed else _nearest_existing_ancestor(out_dir)
+    prior_outputs: dict[Path, bytes | None] = {}
+    attempted_paths: list[Path] = []
+
+    if not (result.passed and result.stamped_bundle is not None):
+        target_paths: tuple[Path, ...] = (witness_path,)
+    elif result.artifact_scope == "mlir_only":
+        target_paths = (mlir_path, witness_path)
+    else:
+        target_paths = (mlir_path, ll_path, bc_path, witness_path)
+
+    try:
+        for candidate in target_paths:
+            prior_outputs[candidate] = _snapshot_output(candidate)
+        if result.passed and result.stamped_bundle is not None:
+            bundle = result.stamped_bundle
+            post_verify = verify_artifacts(
+                bundle.stamped_mlir_text,
+                witness_text=bundle.stamped_witness_json,
+                qir_text=bundle.stamped_qir_text,
+            )
+            if not post_verify.passed:
+                raise LtcError(
+                    Diagnostic(
+                        code=ErrorCode.WITNESS_POSTCONDITION_FAILED,
+                        invariant="ADMISSION_WITNESS",
+                        message="CLI admit self-verification failed",
+                    ),
+                    extra_diagnostics=post_verify.diagnostics,
+                )
+
+            attempted_paths.append(mlir_path)
+            _write_output_file(mlir_path, bundle.stamped_mlir_text.encode("utf-8"))
+            attempted_paths.append(witness_path)
+            _write_output_file(witness_path, bundle.stamped_witness_json.encode("utf-8"))
+            wrote_ll = False
+            wrote_bc = False
+            if bundle.stamped_qir_text is not None:
+                attempted_paths.append(ll_path)
+                _write_output_file(ll_path, bundle.stamped_qir_text.encode("utf-8"))
+                wrote_ll = True
+            if bundle.stamped_qir_bitcode is not None:
+                attempted_paths.append(bc_path)
+                _write_output_file(bc_path, bundle.stamped_qir_bitcode)
+                wrote_bc = True
+
+            if as_json:
+                payload: dict[str, Any] = {
+                    "verdict": "ADMIT",
+                    "artifact_scope": result.artifact_scope,
+                    "selected_d": result.selected_d,
+                    "selected_pool": result.selected_pool,
+                    "selected_objective_value": result.selected_objective_value,
+                    "witness_hash": bundle.witness_hash,
+                    "verified_ir_hash": bundle.verified_ir_hash,
+                    "verified_qir_hash": bundle.verified_qir_hash,
+                    "files": {
+                        "mlir": str(mlir_path),
+                        "qir_ll": str(ll_path) if wrote_ll else None,
+                        "qir_bc": str(bc_path) if wrote_bc else None,
+                        "witness": str(witness_path),
+                    },
+                    "passes": [
+                        cast(dict[str, Any], item).get("name")
+                        for item in cast(list[Any], result.witness.get("passes", []))
+                    ],
+                }
+                sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            else:
+                sys.stdout.write(
+                    f"ADMIT d={result.selected_d} pool={result.selected_pool} "
+                    f"witness_hash={bundle.witness_hash}\n"
+                )
+            return 0
+
+        reject_witness = dict(result.witness)
+        reject_json = json.dumps(reject_witness, indent=2, ensure_ascii=False) + "\n"
+        attempted_paths.append(witness_path)
+        _write_output_file(witness_path, reject_json.encode("utf-8"))
+        if as_json:
+            reject_payload: dict[str, Any] = {
+                "verdict": "REJECT",
+                "artifact_scope": result.artifact_scope,
+                "witness_hash": reject_witness.get("witness_hash"),
+                "witness": str(witness_path),
+                "diagnostics": _diagnostics_payload(result.diagnostics),
+            }
+            sys.stdout.write(json.dumps(reject_payload, indent=2, ensure_ascii=False) + "\n")
+        else:
+            sys.stdout.write("REJECT\n")
+            for diag in result.diagnostics:
+                sys.stdout.write(f"  [{diag.code.value}] ({diag.invariant}) {diag.message}\n")
+        return 1
+    except (LtcError, OSError) as exc:
+        _restore_outputs(prior_outputs, attempted_paths)
+        if not out_dir_existed:
+            _safe_prune_empty_dirs(out_dir, out_dir_anchor)
+        if isinstance(exc, OSError):
+            err = LtcError.create(
+                ErrorCode.CLI_IO_ERROR,
+                "CLI_IO",
+                f"Failed to write admission outputs under {out_dir}: {exc}",
+                location=str(out_dir),
+            )
+            return _emit_admit_exception(err, as_json=as_json)
+        return _emit_admit_exception(exc, as_json=as_json)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -376,6 +1316,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "synth-lut":
         return _run_synth_lut(args)
+
+    if args.command == "admit":
+        return _run_admit(args)
 
     return 2
 

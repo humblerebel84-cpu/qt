@@ -14,6 +14,7 @@ from qt_ltc.core.model import ProfileFingerprint, RendezvousPolicy, StallMode, S
 type StallPluginHandler = Callable[..., StallEvaluationResult]
 
 _TOL = 1e-15
+_MAX_SAFE_INT = 9007199254740991
 _PR_ANY_TIMEOUT_BASE = 12.0 / 35.0
 _PR_ANY_TIMEOUT_DECAY = 7.0 / 200.0
 
@@ -270,12 +271,14 @@ def _append_timeout_field_diags(stall_model: StallModel, diags: list[Diagnostic]
                 location="stall_model.gamma_timeout",
             )
         )
-    elif isinstance(gamma, bool) or _finite_float(gamma) is None or float(gamma) <= 0.0:
+    elif (
+        (finite_gamma := _finite_float(gamma)) is None or finite_gamma <= 0.0 or finite_gamma > 1.0
+    ):
         diags.append(
             _invalid_context_diag(
                 "stall_model.gamma_timeout",
-                "stall_model.gamma_timeout must be finite and > 0 in timeout mode",
-                expected="finite > 0",
+                "stall_model.gamma_timeout must be finite and within (0, 1] in timeout mode",
+                expected="0 < gamma_timeout <= 1",
                 actual=repr(gamma),
             )
         )
@@ -292,12 +295,17 @@ def _append_timeout_field_diags(stall_model: StallModel, diags: list[Diagnostic]
                 actual=str(w_max),
             )
         )
-    elif isinstance(w_max, bool) or not isinstance(w_max, int) or _finite_float(w_max) is None:
+    elif (
+        isinstance(w_max, bool)
+        or not isinstance(w_max, int)
+        or _finite_float(w_max) is None
+        or w_max > _MAX_SAFE_INT
+    ):
         diags.append(
             _invalid_context_diag(
                 "stall_model.W_max_cyc",
-                "stall_model.W_max_cyc must be a positive integer in timeout mode",
-                expected="positive int",
+                "stall_model.W_max_cyc must be a positive safe integer in timeout mode",
+                expected=f"positive int <= {_MAX_SAFE_INT}",
                 actual=repr(w_max),
             )
         )
@@ -413,6 +421,16 @@ def _invoke_plugin_handler(
             "Stall plugin handler returned an invalid result object",
             actual=type(result).__name__,
         )
+    if result.mode != mode:
+        return _plugin_failure_result(
+            mode,
+            k_merges,
+            (
+                f"Stall plugin handler returned result mode {result.mode!r} "
+                f"while evaluating mode {mode!r}"
+            ),
+            actual=repr(result.mode),
+        )
     return result
 
 
@@ -440,6 +458,16 @@ def validate_stall_model(
     reg = registry if registry is not None else default_stall_registry()
     diags: list[Diagnostic] = []
 
+    if stall_model.mode not in ("prefill", "timeout", "correlated_queue_plugin"):
+        diags.append(
+            _invalid_context_diag(
+                "stall_model.mode",
+                f"Unsupported stall_model.mode {stall_model.mode!r}",
+                expected="prefill | timeout | correlated_queue_plugin",
+                actual=repr(stall_model.mode),
+            )
+        )
+
     if stall_model.mode == "timeout":
         _append_timeout_field_diags(stall_model, diags)
     elif stall_model.mode == "correlated_queue_plugin":
@@ -456,13 +484,18 @@ def validate_stall_model(
                     location="stall_model.gamma_stall",
                 )
             )
-        elif _finite_float(gamma_stall) is None or (_finite_float(gamma_stall) or 0.0) <= 0.0:
+        elif (
+            isinstance(gamma_stall, bool)
+            or _finite_float(gamma_stall) is None
+            or (_finite_float(gamma_stall) or 0.0) <= 0.0
+            or (_finite_float(gamma_stall) or 0.0) > 1.0
+        ):
             diags.append(
                 _invalid_context_diag(
                     "stall_model.gamma_stall",
-                    "stall_model.gamma_stall must be finite and > 0 in "
+                    "stall_model.gamma_stall must be finite and within (0, 1] in "
                     "correlated_queue_plugin mode",
-                    expected="finite > 0",
+                    expected="0 < gamma_stall <= 1",
                     actual=repr(gamma_stall),
                 )
             )
@@ -476,6 +509,270 @@ def validate_stall_model(
         plugin_id=stall_model.plugin_id,
         diagnostics=tuple(diags),
     )
+
+
+def validate_correlated_stall_result(
+    stall_model: StallModel,
+    stall_result: StallEvaluationResult,
+) -> tuple[Diagnostic, ...]:
+    """Validate a correlated_queue_plugin result bound and certification fail-closed."""
+    diags: list[Diagnostic] = []
+    if stall_result.mode != "correlated_queue_plugin":
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.STALL_PLUGIN_ERROR,
+                invariant="V9",
+                message=(
+                    f"correlated_queue_plugin handler returned result mode {stall_result.mode!r}"
+                ),
+                location="stall_model.plugin_id",
+                expected="'correlated_queue_plugin'",
+                actual=repr(stall_result.mode),
+            )
+        )
+    if stall_result.soundness_certified is not True:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.STALL_PLUGIN_ERROR,
+                invariant="V9",
+                message=("correlated_queue_plugin handler result is not soundness-certified"),
+                location="stall_model.plugin_id",
+                expected="StallEvaluationResult.soundness_certified == True",
+                actual=repr(stall_result.soundness_certified),
+            )
+        )
+    pr_value = _finite_float(stall_result.pr_any_timeout)
+    if pr_value is None or pr_value < 0.0 or pr_value > 1.0:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.STALL_PLUGIN_ERROR,
+                invariant="V9",
+                message=(
+                    "correlated_queue_plugin handler must return a finite pr_any_timeout "
+                    "probability in [0, 1]"
+                ),
+                location="stall_model.plugin_id",
+                expected="finite probability in [0, 1]",
+                actual=repr(stall_result.pr_any_timeout),
+            )
+        )
+    else:
+        gamma_value = _finite_float(stall_model.gamma_stall)
+        if gamma_value is not None and gamma_value > 0.0 and pr_value > gamma_value + _TOL:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V9_STALL_CONTEXT_INVALID,
+                    invariant="V9",
+                    message=("correlated_queue_plugin tail_prob_upper exceeds gamma_stall"),
+                    location="stall_model.gamma_stall",
+                    expected=f"<= {gamma_value:.16g}",
+                    actual=f"{pr_value:.16g}",
+                )
+            )
+    return tuple(diags)
+
+
+def validate_stall_evaluation_result(
+    stall_model: StallModel,
+    stall_result: StallEvaluationResult,
+    *,
+    k_merges: int,
+    required_pool: int,
+    admitted_pool: int,
+    max_merge_end_cyc: int,
+    r_cyc_resid: float,
+    eps_slack: float,
+    policy: RendezvousPolicy,
+    profile: ProfileFingerprint,
+) -> tuple[Diagnostic, ...]:
+    """Validate any builtin or custom plugin StallEvaluationResult fail-closed before ADMIT."""
+    if stall_result.diagnostics:
+        return tuple(stall_result.diagnostics)
+
+    diags: list[Diagnostic] = []
+    if stall_result.mode != stall_model.mode:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.STALL_PLUGIN_ERROR,
+                invariant="V9",
+                message=(
+                    f"Stall plugin returned result mode {stall_result.mode!r} "
+                    f"while evaluating mode {stall_model.mode!r}"
+                ),
+                location="stall_model.plugin_id",
+                expected=repr(stall_model.mode),
+                actual=repr(stall_result.mode),
+            )
+        )
+        return tuple(diags)
+
+    res_k = _finite_int_or_none(stall_result.k_merges)
+    if res_k is None or res_k != k_merges:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.STALL_PLUGIN_ERROR,
+                invariant="V9",
+                message=(
+                    f"Stall plugin returned inconsistent k_merges={stall_result.k_merges!r} "
+                    f"(expected {k_merges})"
+                ),
+                location="stall_model.k_merges",
+                expected=str(k_merges),
+                actual=repr(stall_result.k_merges),
+            )
+        )
+        return tuple(diags)
+
+    if stall_model.mode == "correlated_queue_plugin":
+        return validate_correlated_stall_result(stall_model, stall_result)
+
+    if stall_model.mode == "timeout":
+        w_max = _finite_int_or_none(stall_model.W_max_cyc)
+        gamma_timeout = _finite_float(stall_model.gamma_timeout)
+        r_val = _finite_float(r_cyc_resid)
+        slack_val = _finite_float(eps_slack)
+        if (
+            w_max is None
+            or w_max <= 0
+            or gamma_timeout is None
+            or gamma_timeout <= 0.0
+            or r_val is None
+            or r_val < 0.0
+            or slack_val is None
+        ):
+            diags.append(
+                _invalid_context_diag(
+                    "stall_model",
+                    "Invalid timeout evaluation context",
+                    expected="valid W_max_cyc, gamma_timeout, r_cyc_resid, and eps_slack",
+                    actual="invalid context",
+                )
+            )
+            return tuple(diags)
+
+        wait_val = _finite_float(stall_result.wait_hazard_det)
+        expected_wait = float(k_merges) * float(w_max) * r_val
+        if wait_val is None or wait_val < 0.0:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.STALL_PLUGIN_ERROR,
+                    invariant="V9",
+                    message="Timeout handler must return finite non-negative wait_hazard_det",
+                    location="selected.stall_verdict.wait_hazard_det",
+                    expected="finite >= 0",
+                    actual=repr(stall_result.wait_hazard_det),
+                )
+            )
+        else:
+            if abs(wait_val - expected_wait) > _TOL:
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.STALL_PLUGIN_ERROR,
+                        invariant="V9",
+                        message=(
+                            "Timeout handler returned wait_hazard_det inconsistent with "
+                            "K * W_max_cyc * r_cyc_resid"
+                        ),
+                        location="selected.stall_verdict.wait_hazard_det",
+                        expected=f"{expected_wait:.16g}",
+                        actual=f"{wait_val:.16g}",
+                    )
+                )
+            if wait_val > slack_val + _TOL:
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.V9_TIMEOUT_HAZARD_EXCEEDS_SLACK,
+                        invariant="V9",
+                        message=(
+                            "Deterministic timeout wait hazard K * W_max_cyc * r_cyc "
+                            "exceeds eps_slack"
+                        ),
+                        location="stall_model.W_max_cyc",
+                        expected=f"<= {slack_val:.16g}",
+                        actual=f"{wait_val:.16g}",
+                    )
+                )
+
+        pr_val = _finite_float(stall_result.pr_any_timeout)
+        if pr_val is None or pr_val < 0.0 or pr_val > 1.0:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.STALL_PLUGIN_ERROR,
+                    invariant="V9",
+                    message=(
+                        "Timeout handler must return finite pr_any_timeout probability in [0, 1]"
+                    ),
+                    location="selected.stall_verdict.pr_any_timeout",
+                    expected="finite probability in [0, 1]",
+                    actual=repr(stall_result.pr_any_timeout),
+                )
+            )
+        elif pr_val > gamma_timeout + _TOL:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.V9_TIMEOUT_HAZARD_EXCEEDS_SLACK,
+                    invariant="V9",
+                    message="Timeout probability pr_any_timeout exceeds gamma_timeout",
+                    location="stall_model.gamma_timeout",
+                    expected=f"<= {gamma_timeout:.16g}",
+                    actual=f"{pr_val:.16g}",
+                )
+            )
+        return tuple(diags)
+
+    # prefill mode
+    if admitted_pool < required_pool:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.V9_PREFILL_POOL_INSUFFICIENT,
+                invariant="V9",
+                message=(
+                    f"admitted_pool ({admitted_pool}) is below required merge pool ({required_pool})"
+                ),
+                location="admitted_pool",
+                expected=f">= {required_pool}",
+                actual=str(admitted_pool),
+            )
+        )
+    expected_ttl = compute_t_expire_cyc(policy, profile.tau_se_ns)
+    res_ttl = _finite_int_or_none(stall_result.t_expire_cyc)
+    if expected_ttl is None:
+        diags.append(
+            _invalid_context_diag(
+                "policy",
+                "Cannot derive authoritative comm-buffer T_expire_cyc from policy/profile",
+                expected="valid RendezvousPolicy and positive tau_se_ns",
+                actual="None",
+            )
+        )
+    elif res_ttl is None or res_ttl < 0 or res_ttl != expected_ttl:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.STALL_PLUGIN_ERROR,
+                invariant="V9",
+                message=(
+                    f"Prefill handler returned t_expire_cyc={stall_result.t_expire_cyc!r} "
+                    f"inconsistent with policy TTL ({expected_ttl})"
+                ),
+                location="selected.stall_verdict.t_expire_cyc",
+                expected=str(expected_ttl),
+                actual=repr(stall_result.t_expire_cyc),
+            )
+        )
+    elif max_merge_end_cyc > res_ttl:
+        diags.append(
+            Diagnostic(
+                code=ErrorCode.V9_PREFILL_TTL_EXCEEDED,
+                invariant="V9",
+                message=(
+                    f"Final merge completion ({max_merge_end_cyc}) exceeds T_expire_cyc ({res_ttl})"
+                ),
+                location="max_merge_end_cyc",
+                expected=f"<= {res_ttl}",
+                actual=str(max_merge_end_cyc),
+            )
+        )
+    return tuple(diags)
 
 
 def evaluate_prefill_stall(
@@ -736,7 +1033,7 @@ def evaluate_prefill_stall(
         t_expire_cyc is None and policy_obj is None and profile_obj is None and tau_se_ns is None
     )
     if k_value == 0 and ttl_inputs_omitted:
-        pass
+        computed_t_expire = None
     elif t_expire_cyc is not None:
         if (
             isinstance(t_expire_cyc, bool)

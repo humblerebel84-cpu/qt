@@ -77,9 +77,10 @@ Enforced in CI via unit tests inspecting `sys.modules` and static AST imports:
    - Inputs: `--profile <profile.json>`, `--envelope <envelope.json>`.
    - `physics.circuits` builds the clean SI1000 surface-code circuit; `physics.dropouts` rewrites the circuit for canonical `bulk`/`edge`/`corner` dropouts up to `k_max`; `physics.lut_synth` calls `detector_error_model(decompose_errors=True)`, computes `d_eff`, samples `w` for `w_cut(alpha_cut)`, decodes with `pymatching`, and writes a schema-validated `template_lut` JSON artifact.
 3. **Admission Gate Flow (`qt-ltc admit`):**
-   - Inputs: circuit DAG / Stim input, host-side `profile_catalog[d]`, `envelope`, `budget`, `policy`, `stall_model`.
-   - For each `(d, pool_size)` in `budget.sweep_candidates`, `admission.gate` executes Pass 1 (`ltc-envelope-synth`), Pass 2 (`ltc-qsink-schedule`), Pass 3 (`ltc-hazard-verify`), and `admission.stall_models.evaluate()`.
-   - Over all passing candidates, `admission.gate` minimizes `budget.sweep_objective`, executes the 5-step acyclic witness assembly (`verified_ir_hash` -> `verified_qir_hash` -> `witness_hash` -> stamp MLIR & QIR), runs `verifier.engine` on its own outputs as a hard post-condition, and writes `.mlir`, `.ll`, and `.witness.json`.
+   - Inputs: post-lowering `ltc v1.0` MLIR circuit DAG (`--circuit <dag.mlir>`), host-side `profile_catalog[d]`, `envelope`, `budget`, `policy`, `stall_model` (Stim defect-envelope template LUTs are synthesized separately via `qt-ltc synth-lut` and supplied in `profile_catalog[d]`).
+   - For each `(d, pool_size)` in `budget.sweep_candidates`, `admission.gate` looks up `d` in `profile_catalog` (recording `stage = "catalog"` on miss) and executes Pass 1 (`ltc-envelope-synth`), Pass 2 (`ltc-qsink-schedule` hard-capped by `D_buf_cyc` and `barrier_set`), Pass 3 (`ltc-hazard-verify`), and `admission.stall_models.evaluate_stall_model()`. All stall evaluation results (builtin and custom handlers across `prefill`, `timeout`, and `correlated_queue_plugin`) fail closed via `validate_stall_evaluation_result()` unless mode/count, finite bounds, certification, and policy/threshold checks hold.
+   - `inputs.profile_catalog_hash` is computed deterministically via `sha256_jcs` over `{str(d): {"profile": <canonical profile dict with sorted barrier_set and d_clean-sorted t_dec_table>, "template_lut": <id-sorted canonical lut list>, "template_lut_sym": <sym>}}`.
+   - Over all passing candidates, `admission.gate` selects the winner using the deterministic tie-break tuple `(objective_value, d, pool_size, D_buf_cyc, profile_hash)`, executes the 5-step acyclic witness assembly (`verified_ir_hash` -> `verified_qir_hash` -> `witness_hash` -> stamp MLIR & QIR), records all three passes (`ltc-envelope-synth`, `ltc-qsink-schedule`, `ltc-hazard-verify`) in `witness.passes`, runs `verifier.engine` on its own outputs as a hard post-condition, and returns `AdmissionGateResult`. The `qt-ltc admit` CLI accepts a distance-keyed `profile_catalog` JSON plus `budget`/`policy`/`stall` JSON overrides and writes stamped `{stem}.mlir`, `{stem}.ll`/`.bc` (unless `mlir_only`), and `{stem}.witness.json` under `--out-dir`.
 4. **Supervisor Simulation Flow (`qt-ltc sim`):**
    - Inputs: verified contract bundle + Stim/Zenodo syndrome stream + parameterized heavy-tail latency model `S(t | delta, w)`.
    - `sim.fsm`, `sim.fence`, and `sim.buffer` advance cycle-by-cycle and emit a Tier 1–4 incident and budget audit log.
@@ -391,15 +392,15 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | `V9_PREFILL_TTL_EXCEEDED` | `V9` | `mode == "prefill"` and `last_merge_cyc + last_merge_seam_d > T_expire_cyc` |
 | `V9_TIMEOUT_GAMMA_MISSING` | `V9` | `mode == "timeout"` and `gamma_timeout is None` |
 | `V9_TIMEOUT_WMAX_MISSING` | `V9` | `mode == "timeout"` and `W_max_cyc is None` or `W_max_cyc <= 0` |
-| `V9_TIMEOUT_HAZARD_EXCEEDS_SLACK` | `V9` | `mode == "timeout"` and `K * W_max_cyc * r_cyc_resid_wc > eps_slack` |
+| `V9_TIMEOUT_HAZARD_EXCEEDS_SLACK` | `V9` | `mode == "timeout"` and deterministic wait hazard `K * W_max_cyc * r_cyc_resid_wc > eps_slack`, or timeout tail probability `pr_any_timeout > gamma_timeout` |
 | `V9_PLUGIN_GAMMA_MISSING` | `V9` | `mode == "correlated_queue_plugin"` and `gamma_stall is None` |
 | `V9_STALL_CONTEXT_MISSING` | `V9` | Required stall-model evaluator or prefill TTL context is omitted (`stall_model`, `policy`, `profile`, positive `k_merges`/`required_pool`/`max_merge_end_cyc`, or `tau_se_ns`) |
-| `V9_STALL_CONTEXT_INVALID` | `V9` | Stall context has wrong type, or a non-finite/out-of-domain value (`gamma_timeout`/`gamma_stall`/`W_max_cyc`/`tau_se_ns`/`profile.d`/`policy.watermark_pairs`/`admitted_pool`/`r_cyc_resid`/`eps_slack`/`pr_any_timeout`) |
+| `V9_STALL_CONTEXT_INVALID` | `V9` | Stall context has wrong type, or a non-finite/out-of-domain value (`gamma_timeout`/`gamma_stall`/`W_max_cyc`/`tau_se_ns`/`profile.d`/`policy.watermark_pairs`/`admitted_pool`/`r_cyc_resid`/`eps_slack`/`pr_any_timeout`), including probabilities above `1` or correlated plugin bounds exceeding `gamma_stall` |
 | `V10A_WITNESS_HASH_MISMATCH` | `V10a` | `admitted.witness_hash` (MLIR or QIR slot 11) `!= sha256(jcs(witness \ {"witness_hash"}))` |
 | `V10B_IR_HASH_MISMATCH` | `V10b` | `witness.verified_ir_hash != sha256(canonical_mlir(witness_hash=""))` |
 | `V10B_QIR_HASH_MISMATCH` | `V10b` | `witness.verified_qir_hash != sha256(jcs(qir_projection(admitted[11]="")))` |
 | `V10B_SCOPE_MISMATCH` | `V10b` | QIR verification requested on `artifact_scope == "mlir_only"` or `verified_qir_hash is None` |
-| `V10C_FIELD_DRIFT` | `V10c` | Any of the 11 paired non-hash fields differs between `#ltc.admitted_contract` / `!qir.ltc.admitted[0..10]` and `witness.selected` (float tol `1e-15`), or `K_merges` / `r_cyc_resid_wc` drifts |
+| `V10C_FIELD_DRIFT` | `V10c` | Any of the 11 paired non-hash fields differs between `#ltc.admitted_contract` / `!qir.ltc.admitted[0..10]` and `witness.selected` (float tol `1e-15`), or `K_merges` / `r_cyc_resid_wc` / `stall_verdict.passed` / `stall_verdict.soundness_certified` drifts |
 | `V10C_FUNCTION_SET_MISMATCH` | `V10c` | Defined function symbol set differs between MLIR module and lowered QIR projection |
 
 **Structural-Defect Suppression Policy (ADR-014, SPEC §8):** When static verification finds any function-level CFG or SSA defect (`LTC_CFG_MALFORMED`, `LTC_UNDEFINED_BLOCK`, `LTC_DUPLICATE_SSA`, `LTC_UNDEFINED_SSA`), only CFG/SSA-dependent hazard and timeline evaluations (`V6` op/DAG-edge suffix walk, `V9` `prefill` TTL accumulation, and `V9` `timeout` wait-hazard ceiling) are suppressed for that verification pass. Module-level configuration checks (`V1`–`V5`, `V6` `ltc.schedule_verified == true`, `V9` stall-context presence/type/domain checks for `gamma_timeout`, `gamma_stall`, `W_max_cyc`, and prefill `profile.tau_se_ns`, and `V9` `prefill` `admitted_pool`) plus `V7`–`V8` continue to execute unconditionally.
@@ -431,11 +432,11 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | :--- | :--- | :--- |
 | `WITNESS_POSTCONDITION_FAILED` | `admission/witness` | Witness template `verdict != "ADMIT"` or stamped bundle fails `verify_artifacts()` |
 | `UNREGISTERED_STALL_PLUGIN` | `admission/stall_models` | Stall mode invoked with an unregistered/mode-incompatible `plugin_id` or a registered plugin lacking a callable handler (fail-closed) |
-| `STALL_PLUGIN_ERROR` | `admission/stall_models` | Registered stall plugin handler raises, has no evaluator-context parameters, or returns a non-`StallEvaluationResult` value (wrapped as fail-closed diagnostic) |
+| `STALL_PLUGIN_ERROR` | `admission/stall_models` | Invalid/uncertified results, handler exceptions, incompatible handler signatures, wrong result modes, or runtime errors from custom `correlated_queue_plugin`, `timeout`, or `prefill` plugin handlers (wrapped as fail-closed diagnostic) |
 | `ADMIT_PROFILE_CATALOG_MISSING` | `admission/gate` | Candidate distance `d` in `sweep_candidates` not present in host-side `profile_catalog[d]` |
-| `ADMIT_PROFILE_CATALOG_CONFLICT` | `admission/gate` | Duplicate `profile_hash` entries in a host-side profile catalog (fail-closed rejection at admission) |
+| `ADMIT_PROFILE_CATALOG_CONFLICT` | `admission/gate` | Duplicate `profile_hash` entries, duplicate `profile.d` entries, or mapping key `!= entry.profile.d` in a host-side profile catalog (fail-closed rejection at admission) |
 | `ADMIT_UNBOUNDED_CFG_CYCLE` | `admission/pass_hazard` | Syntactically valid CFG containing a reachable cycle with unbounded timing/hazard (distinct from `LTC_CFG_MALFORMED`, which covers malformed CFG structure) |
-| `ADMIT_NO_FEASIBLE_CANDIDATE` | `admission/gate` | All `(d, pool)` candidates rejected across envelope, hazard, or stall stages |
+| `ADMIT_NO_FEASIBLE_CANDIDATE` | `admission/gate` | All `(d, pool)` candidates rejected across catalog, envelope, qsink, hazard, or stall stages |
 | `SIM_TIER1_AFTER_COMMIT` | `sim/fsm` | Assertion guard: Tier-1 discard attempted on slot in `MERGE_COMMITTED` or `ENTANGLED` |
 | `SIM_EPOCH_FENCE_UNALIGNED` | `sim/fence` | Assertion guard: AWG write committed outside a logical-round boundary |
 | `SIM_SEAM_STARVATION` | `sim/buffer` | Assertion guard: committed seam batch expired mid-merge |

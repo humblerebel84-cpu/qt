@@ -512,7 +512,7 @@
       "properties": {
         "d": { "type": "integer", "minimum": 3, "maximum": 9007199254740991 },
         "pool": { "$ref": "#/$defs/safeNonNegInt" },
-        "stage": { "type": "string", "enum": ["envelope", "hazard", "stall"] },
+        "stage": { "type": "string", "enum": ["catalog", "envelope", "qsink", "hazard", "stall"] },
         "status": { "type": "string", "enum": ["REJECT", "ADMIT_CANDIDATE"] },
         "D_buf_cyc": { "$ref": "#/$defs/safePosInt" },
         "eps_wc": { "type": "number", "minimum": 0.0 },

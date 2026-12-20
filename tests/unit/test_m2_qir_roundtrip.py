@@ -727,7 +727,9 @@ def test_cf_switch_lowers_to_qir_and_roundtrips_through_bitcode() -> None:
 
     # Full end-to-end stamped bundle with cf.switch (.mlir + .ll + .bc + witness.json)
     tpl_wit = _load_golden_witness()
-    cast(dict[str, Any], tpl_wit["selected"])["stall_verdict"]["K_merges"] = 0
+    sw_stall = cast(dict[str, Any], cast(dict[str, Any], tpl_wit["selected"])["stall_verdict"])
+    sw_stall["K_merges"] = 0
+    sw_stall["wait_hazard_det"] = 0.0
     stamped_sw = assemble_and_stamp_artifacts(mod, tpl_wit, artifact_scope="mlir_and_qir")
     assert stamped_sw.stamped_qir_text is not None
     assert stamped_sw.stamped_qir_bitcode is not None
