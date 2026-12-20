@@ -63,7 +63,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - Rotated surface-code Stim circuit builder with configurable SI1000 circuit-level noise (including idle depolarization).
 - Circuit-level single-dropout rewriter supporting bulk data, bulk ancilla, edge, and coupler dropouts via merged super-stabilizer schedules (no raw DEM edge deletion).
 - Canonical template enumerator (`clean`, `bulk`, `edge`, `corner` classes) calling `circuit.detector_error_model(decompose_errors=True)`, computing exact `d_eff` via graphlike shortest logical error search, sampling syndrome weights `w` to compute `w_cut(alpha_cut)`, and decoding with `pymatching==2.4.0` to compute `p_cyc` and `d_eps_drop`.
-- CLI command: `qt-ltc synth-lut --profile <profile.json> --envelope <envelope.json> --out <lut.json>`.
+- CLI command: `qt-ltc synth-lut --profile <profile.json> [--templates <kinds>] [--rounds <n>] [--shots <n>] [--alpha-cut <a>] [--seed <n>] --out <lut.json>`.
 
 **Exit Criteria:**
 - Generated DEMs for all clean and single-dropout templates at `d in {3, 5, 7, 9}` load cleanly into `pymatching.Matching.from_detector_error_model()` with zero undecomposed-hyperedge errors.
@@ -75,15 +75,17 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 
 ## Milestone 4 — Three-Pass Admission Gate & End-to-End Thin Vertical Slice
 **Goal:** Connect all passes into a single auditable admission pipeline (`src/qt_ltc/admission/` and `src/qt_ltc/cli/`).
+**Status:** **DONE** — M4a (envelope synthesis + stall evaluators), M4b (hazard verification + shared V4–V6/V9 helpers), M4c (qsink schedule + admission gate + `qt-ltc admit` CLI + witness hardening), and M4d (packaged-wheel CI admission smoke + documentation alignment) verified via automated tests on Windows.
 
 **Deliverables:**
 - Pass 1 (`ltc-envelope-synth`), Pass 2 (`ltc-qsink-schedule` hard-capped by `D_buf_cyc` and `barrier_set`), and Pass 3 (`ltc-hazard-verify` backward `eps_suffix` pass with explicit `k_resid = 0` handling).
 - Non-monotonic `(d, pool)` sweep supporting `min_eps_wc`, `min_t_prog`, and `min_t_prog_x_eps_wc`.
 - Stall-model evaluators for `prefill` (`last_merge_cyc + last_merge_seam_d <= T_expire_cyc`) and `timeout` (`K * W_max_cyc * r_cyc_wc <= eps_slack` + `gamma_timeout` estimator), plus explicit structured rejection for unregistered `correlated_queue_plugin`.
-- CLI command: `qt-ltc admit --circuit <dag.mlir> --catalog <catalog.json> --budget <budget.json> --policy <policy.json> --stall <stall.json> --out-dir <dir>` (consuming Stim-synthesized template LUTs produced by `qt-ltc synth-lut` in `--catalog`).
+- CLI command: `qt-ltc admit --circuit <dag.mlir> --catalog <catalog.json> --budget <budget.json> --policy <policy.json> --stall <stall.json> --out-dir <dir> [--artifact-scope {mlir_only,mlir_and_qir}] [--json]` (consuming Stim-synthesized template LUTs produced by `qt-ltc synth-lut` in `--catalog`).
+- M4d release wrap-up: packaged-wheel CI `wheel-smoke` exercising `qt-ltc admit` -> `qt-ltc verify` end-to-end, checked-in admission fixture catalog/budget/policy/stall JSON, and README/roadmap alignment with the implemented toolchain.
 
-**Exit Criteria:**
-- End-to-end CLI run on a multi-candidate sweep (`d in {7, 9, 11, 13}`) reproduces the non-monotonic interior optimum (rejecting low `d` on hazard, high `d` on `D_buf_cyc > D_hw_max_cyc`, and undersized pool on `gamma_timeout`), emits stamped `.mlir`, `.ll`, and `.witness.json`, and self-verifies `PASS` under `qt-ltc verify`.
+**Exit Criteria (all completed — M4a–M4d):**
+- End-to-end CLI run on a multi-candidate sweep (`d in {7, 9, 11, 13}`) reproduces the non-monotonic interior optimum (rejecting low `d` on hazard, high `d` on `D_buf_cyc > D_hw_max_cyc`, and undersized pool on `gamma_timeout`), emits stamped `.mlir`, `.ll`, `.bc`, and `.witness.json`, and self-verifies `PASS` under `qt-ltc verify`.
 - Mutating the schedule after Pass 3 clears `ltc.schedule_verified` and causes `V6` to reject until re-verified.
 
 ---

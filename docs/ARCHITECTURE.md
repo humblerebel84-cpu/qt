@@ -74,7 +74,7 @@ Enforced in CI via unit tests inspecting `sys.modules` and static AST imports:
    - `core.mlir_parser` parses MLIR into `MlirModule`; `qir.llvm_parser` + `qir.projector` validate the default-deny allowlist and build `QirProjection`.
    - `verifier.engine` executes `V1`–`V10c` and emits a structured JSON report and exit code (`0` = `PASS`, `1` = `FAIL`, `2` = CLI/I/O usage error).
 2. **LUT Synthesis Flow (`qt-ltc synth-lut`):**
-   - Inputs: `--profile <profile.json>`, `--envelope <envelope.json>`.
+   - Inputs: `--profile <profile.json>`, optional `--templates`, `--rounds`, `--shots`, `--alpha-cut`, and `--seed`; output via `--out <lut.json>`.
    - `physics.circuits` builds the clean SI1000 surface-code circuit; `physics.dropouts` rewrites the circuit for canonical `bulk`/`edge`/`corner` dropouts up to `k_max`; `physics.lut_synth` calls `detector_error_model(decompose_errors=True)`, computes `d_eff`, samples `w` for `w_cut(alpha_cut)`, decodes with `pymatching`, and writes a schema-validated `template_lut` JSON artifact.
 3. **Admission Gate Flow (`qt-ltc admit`):**
    - Inputs: post-lowering `ltc v1.0` MLIR circuit DAG (`--circuit <dag.mlir>`), host-side `profile_catalog[d]`, `envelope`, `budget`, `policy`, `stall_model` (Stim defect-envelope template LUTs are synthesized separately via `qt-ltc synth-lut` and supplied in `profile_catalog[d]`).

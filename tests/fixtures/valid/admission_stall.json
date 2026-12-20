@@ -1,0 +1,8 @@
+{
+  "mode": "timeout",
+  "W_max_cyc": 900,
+  "gamma_timeout": 0.001,
+  "gamma_stall": null,
+  "plugin_id": "builtin.timeout_v1",
+  "contention_group": "link_0"
+}

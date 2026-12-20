@@ -134,3 +134,73 @@ jobs:
               assert out_lut.is_file()
               parsed_lut = json.loads(out_lut.read_text(encoding="utf-8"))
               assert parsed_lut["template_lut_sym"] == "lut_sc_grid_2d_d9"
+
+              admit_dir = tmp_path / "admitted"
+              admit_result = subprocess.run(
+                  [
+                      str(cli_exe),
+                      "admit",
+                      "--circuit",
+                      str(repo_root / "tests/fixtures/valid/distributed_t_gadget_tail.mlir"),
+                      "--catalog",
+                      str(repo_root / "tests/fixtures/valid/admission_catalog.json"),
+                      "--budget",
+                      str(repo_root / "tests/fixtures/valid/admission_budget.json"),
+                      "--policy",
+                      str(repo_root / "tests/fixtures/valid/admission_policy.json"),
+                      "--stall",
+                      str(repo_root / "tests/fixtures/valid/admission_stall.json"),
+                      "--out-dir",
+                      str(admit_dir),
+                      "--artifact-scope",
+                      "mlir_and_qir",
+                      "--json",
+                  ],
+                  cwd=tmp_path,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              assert admit_result.returncode == 0, (
+                  f"qt-ltc admit failed (exit {admit_result.returncode}):\n"
+                  f"stdout:\n{admit_result.stdout}\nstderr:\n{admit_result.stderr}"
+              )
+              admit_payload = json.loads(admit_result.stdout)
+              assert admit_payload["verdict"] == "ADMIT"
+              assert set(admit_payload["files"]) == {"mlir", "qir_ll", "qir_bc", "witness"}
+              stem = "distributed_t_gadget_tail"
+              admitted_mlir = admit_dir / f"{stem}.mlir"
+              admitted_ll = admit_dir / f"{stem}.ll"
+              admitted_bc = admit_dir / f"{stem}.bc"
+              admitted_witness = admit_dir / f"{stem}.witness.json"
+              for artifact in (admitted_mlir, admitted_ll, admitted_bc, admitted_witness):
+                  assert artifact.is_file(), f"Missing admitted artifact: {artifact}"
+                  assert artifact.stat().st_size > 0, f"Empty admitted artifact: {artifact}"
+
+              verify_admitted = subprocess.run(
+                  [
+                      str(cli_exe),
+                      "verify",
+                      "--ir",
+                      str(admitted_mlir),
+                      "--witness",
+                      str(admitted_witness),
+                      "--qir",
+                      str(admitted_ll),
+                      "--json",
+                  ],
+                  cwd=tmp_path,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              assert verify_admitted.returncode == 0, (
+                  f"qt-ltc verify on admitted artifacts failed "
+                  f"(exit {verify_admitted.returncode}):\n"
+                  f"stdout:\n{verify_admitted.stdout}\nstderr:\n{verify_admitted.stderr}"
+              )
+              verify_payload = json.loads(verify_admitted.stdout)
+              assert verify_payload["verdict"] == "PASS"
+              assert verify_payload["diagnostics"] == []
