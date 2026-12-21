@@ -1,0 +1,10 @@
+{
+  "p_tail": 0.05,
+  "tail_dist": "pareto",
+  "tail_scale_ns": 1500.0,
+  "tail_alpha": 2.2,
+  "weight_slope": 0.02,
+  "w_nominal": 4,
+  "warmup_shots": 1,
+  "warmup_scale_ns": 800.0
+}

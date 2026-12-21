@@ -911,14 +911,16 @@ def test_m5a_f10_docs_and_roadmap_reconciled() -> None:
     arch = (REPO_ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
     roadmap = (REPO_ROOT / "docs" / "ROADMAP.md").read_text(encoding="utf-8")
 
-    assert "Milestones M0\u2013M5a \u2014 complete and verified." in readme
-    assert "Milestone 5b Zenodo syndrome replay adapter" in readme
+    assert "Milestones M0\u2013M5c \u2014 complete and verified." in readme
+    assert "zenodo_replay.py" in readme
+    assert "### `qt-ltc sim`" in readme
     assert "Runtime supervisor simulator (`src/qt_ltc/sim/`, Milestone 5)" not in readme
     assert "[M5a]" in arch
-    assert "[M5b, planned]" in arch
+    assert "[M5c]" in arch
     assert "`F_0 > 1.0`" in arch
     assert "[x] (**M5a**)" in roadmap
-    assert "[ ] (**M5b**)" in roadmap
+    assert "[x] (**M5b**)" in roadmap
+    assert "[x] (**M5c**)" in roadmap
 
 
 def test_m5a_audit_f2_epoch_non_overlap_no_window_and_epoch_id_parity() -> None:

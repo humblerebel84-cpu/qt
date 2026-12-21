@@ -2804,6 +2804,7 @@ def test_m5a_sim_ast_import_isolation_and_no_stubs() -> None:
         "scheduler.py",
         "simulator.py",
         "types.py",
+        "zenodo_replay.py",
     }
     py_files = sorted(SIM_DIR.glob("*.py"))
     assert {path.name for path in py_files} == expected_files

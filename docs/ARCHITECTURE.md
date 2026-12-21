@@ -39,16 +39,16 @@ src/qt_ltc/
 │   ├── stall_models.py    # prefill, timeout, and correlated_queue_plugin registry
 │   ├── gate.py            # Non-monotonic (d, pool) sweep over host-side profile_catalog[d]
 │   └── witness.py         # Acyclic 5-step dual-hash witness assembly and stamping
-├── sim/                   # Milestone 5a (implemented) & 5b (planned): discrete-event runtime supervisor & Zenodo replay
+├── sim/                   # Milestone 5a-5c (implemented): discrete-event runtime supervisor & Zenodo replay
 │   ├── types.py           # [M5a] Frozen slots dataclasses, event payload union, SimConfig
 │   ├── scheduler.py       # [M5a] Deterministic heapq scheduler ordered by (cycle, priority, seq)
 │   ├── fsm.py             # [M5a] Pure-functional transition(state, event, context): 4-tier causal escalation, REROUTING, monotonic D_buf shrink
 │   ├── fence.py           # [M5a] Physical-cycle epoch write fence aligned to logical boundaries
 │   ├── buffer.py          # [M5a] Async direct->distill->discard pool + full-batch commit guard
 │   ├── simulator.py       # [M5a] simulate() driver: verify, CFG walk, event loop, schema-validated audit-log emission
-│   └── zenodo_replay.py   # [M5b, planned] Public Willow/Sycamore syndrome log replay adapter
+│   └── zenodo_replay.py   # [M5c] Pure-stdlib Willow/Sycamore .b8 & JSONL replay adapter + HeavyTailLatencyModel
 └── cli/                   # User-facing CLI (qt-ltc)
-    └── main.py            # Subcommands: verify, synth-lut, admit (implemented); sim (planned M5b)
+    └── main.py            # Subcommands: verify, synth-lut, admit, sim (all implemented)
 ```
 
 ### Mandatory Import Matrix

@@ -1165,6 +1165,36 @@ class _SimRuntime:
 _DEFAULT_SIM_CONFIG = SimConfig()
 
 
+def _build_planned_ops(
+    module: MlirModule,
+    config: SimConfig,
+    *,
+    max_cycles: int | None = None,
+) -> tuple[_PlannedOp, ...]:
+    resid_template = next(
+        entry for entry in module.template_lut if entry.id == module.resid_tmpl_id
+    )
+    resid_p_cyc = float(module.active_patches) * resid_template.p_cyc
+    selected_funcs = _select_functions(module, config)
+    plan_horizon = (
+        max(0, min(max_cycles, 4096))
+        if max_cycles is not None
+        else max(module.admitted.D_buf_cyc * 4, 256)
+    )
+    planned_ops_list: list[_PlannedOp] = []
+    for func in selected_funcs:
+        if config.branch_policy == "worst_case":
+            chosen_path = _choose_func_worst_case_path(
+                func,
+                resid_p_cyc,
+                plan_horizon=plan_horizon,
+            )
+        else:
+            chosen_path = _seeded_path(func, config.seed, plan_horizon=plan_horizon)
+        planned_ops_list.extend(_planned_ops(chosen_path))
+    return tuple(planned_ops_list)
+
+
 def simulate(
     mlir_text: str,
     witness_json: str | Mapping[str, object] | None = None,
@@ -1203,28 +1233,7 @@ def simulate(
         raise LtcError(first, extra_diagnostics=verification.diagnostics[1:])
     module = parse_mlir(mlir_text)
     seam_d, seam_mode = _validate_seam_configuration(module)
-    resid_template = next(
-        entry for entry in module.template_lut if entry.id == module.resid_tmpl_id
-    )
-    resid_p_cyc = float(module.active_patches) * resid_template.p_cyc
-    selected_funcs = _select_functions(module, config)
-    plan_horizon = (
-        max(0, min(max_cycles, 4096))
-        if max_cycles is not None
-        else max(module.admitted.D_buf_cyc * 4, 256)
-    )
-    planned_ops_list: list[_PlannedOp] = []
-    for func in selected_funcs:
-        if config.branch_policy == "worst_case":
-            chosen_path = _choose_func_worst_case_path(
-                func,
-                resid_p_cyc,
-                plan_horizon=plan_horizon,
-            )
-        else:
-            chosen_path = _seeded_path(func, config.seed, plan_horizon=plan_horizon)
-        planned_ops_list.extend(_planned_ops(chosen_path))
-    planned = tuple(planned_ops_list)
+    planned = _build_planned_ops(module, config, max_cycles=max_cycles)
     stress = _normalize_stress_events(stress_events)
     reserved_slot_ids = tuple(
         item.event.slot_id
