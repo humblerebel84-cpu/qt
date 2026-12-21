@@ -469,6 +469,8 @@ def _handle_profile_mismatch(
         or not event.faster
         or event.new_D_buf_cyc <= 0
         or event.new_D_buf_cyc >= current_effective
+        or event.oldest_open_window_depth < 0
+        or event.oldest_open_window_depth > current_effective
     ):
         return _abort(
             state,
@@ -476,7 +478,8 @@ def _handle_profile_mismatch(
             "PROFILE_MISMATCH_SLOWER",
             (
                 f"Live profile mismatch {event.new_profile_hash!r} regressed or did not "
-                f"strictly shrink D_buf ({event.new_D_buf_cyc} >= {current_effective})"
+                f"strictly shrink D_buf (new={event.new_D_buf_cyc}, "
+                f"oldest_open={event.oldest_open_window_depth}, current={current_effective})"
             ),
         )
     effective = max(event.new_D_buf_cyc, event.oldest_open_window_depth)

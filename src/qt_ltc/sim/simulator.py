@@ -1050,28 +1050,55 @@ class _SimRuntime:
                 break
             self.total_cycles = cycle + 1
             all_aborted = all(state.state == "ABORTED" for state in self.components.values())
-            if (
+            has_unresolved = any(
+                state.state in ("REROUTING", "RESETTING", "FENCED")
+                for state in self.components.values()
+            )
+            has_undrained = any(
+                bool(self.queues.get(cid)) and state.state != "ABORTED"
+                for cid, state in self.components.items()
+            )
+            nominal_horizon = max(self.planned_end_cycle, max_stress_cycle + 1)
+            quiescent_at_horizon = (
                 not self._is_fence_busy()
                 and not self.pending_epoch_requests
                 and len(self.scheduler) == 0
                 and len(self.buffer.active_merges) == 0
-                and (
-                    all_aborted
-                    or (
-                        cycle + 1 >= self.planned_end_cycle
-                        and cycle + 1 >= max(self.planned_end_cycle, max_stress_cycle + 1)
-                    )
-                )
+            )
+            if (
+                quiescent_at_horizon
+                and not has_unresolved
+                and not has_undrained
+                and (all_aborted or cycle + 1 >= nominal_horizon)
             ):
                 finished = True
                 break
+            if (
+                quiescent_at_horizon
+                and (has_unresolved or has_undrained)
+                and (cycle + 1 >= nominal_horizon)
+            ):
+                self.truncated = True
+                break
             cycle += 1
-        if not finished and (
-            len(self.scheduler) > 0
-            or self.total_cycles < self.planned_end_cycle
-            or self._is_fence_busy()
-            or bool(self.pending_epoch_requests)
-            or len(self.buffer.active_merges) > 0
+        if (
+            not self.truncated
+            and not finished
+            and (
+                len(self.scheduler) > 0
+                or self.total_cycles < self.planned_end_cycle
+                or self._is_fence_busy()
+                or bool(self.pending_epoch_requests)
+                or len(self.buffer.active_merges) > 0
+                or any(
+                    state.state in ("REROUTING", "RESETTING", "FENCED")
+                    for state in self.components.values()
+                )
+                or any(
+                    bool(self.queues.get(cid)) and state.state != "ABORTED"
+                    for cid, state in self.components.items()
+                )
+            )
         ):
             self.truncated = True
 
