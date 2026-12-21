@@ -1,0 +1,1231 @@
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
+
+from qt_ltc.core.constants import ALLOWED_LTC_OPS, CFG_BRANCH_OPS
+from qt_ltc.core.errors import ErrorCode, LtcError
+from qt_ltc.core.jcs_hash import MAX_SAFE_INT, JsonValue
+from qt_ltc.core.mlir_parser import parse_mlir
+from qt_ltc.core.model import (
+    AttrValue,
+    LtcType,
+    MlirBlock,
+    MlirFunc,
+    MlirModule,
+    MlirOp,
+    SeamBatchType,
+)
+from qt_ltc.sim.buffer import (
+    BufferManager,
+    buffer_summary_counts,
+    validate_seam_mode,
+)
+from qt_ltc.sim.fence import EpochFence, validate_open_windows
+from qt_ltc.sim.fsm import transition
+from qt_ltc.sim.scheduler import SimScheduler
+from qt_ltc.sim.types import (
+    BufferTickEvent,
+    CommitSeamEvent,
+    ComponentState,
+    DefectEvent,
+    EpochCommitEvent,
+    EpochRequestEvent,
+    GuardViolation,
+    HeadroomExhaustedEvent,
+    HeraldEvent,
+    Incident,
+    ProfileMismatchEvent,
+    RerouteCompleteEvent,
+    ResetCompleteEvent,
+    ScheduledStressEvent,
+    SimConfig,
+    SimEffectRecord,
+    SimEvent,
+    SimulationResult,
+    Tier1DiscardEvent,
+    TransitionContext,
+    TransitionResult,
+    VerdictLateEvent,
+    VerdictOntimeEvent,
+    WaitTimeoutEvent,
+)
+from qt_ltc.verifier.engine import validate_sim_audit_log_schema, verify_artifacts
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedOp:
+    op_name: str
+    latency_cyc: int
+    error_cost: float
+    eps_suffix: float
+    component_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedOpStartEvent:
+    cycle: int
+    component_id: int
+    op: _PlannedOp
+
+
+@dataclass(frozen=True, slots=True)
+class _PathPlan:
+    blocks: tuple[str, ...]
+    ops: tuple[MlirOp, ...]
+
+
+type _QueuedAction = SimEvent | _PlannedOpStartEvent
+
+
+def _attr_value(op: MlirOp, key: str) -> AttrValue | None:
+    for name, value in op.attrs:
+        if name == key:
+            return value
+    return None
+
+
+def _as_int(value: AttrValue | None, default: int = 0) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return default
+
+
+def _as_float(value: AttrValue | None, default: float = 0.0) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        if math.isfinite(fval):
+            return fval
+    return default
+
+
+def _iter_ltc_types(module: MlirModule) -> Iterable[LtcType]:
+    seen: list[LtcType] = []
+
+    def add_type(ty: LtcType) -> None:
+        seen.append(ty)
+
+    for func in module.functions:
+        for _, ty in func.params:
+            add_type(ty)
+        for ty in func.result_types:
+            add_type(ty)
+        for block in func.body.blocks:
+            for _, ty in block.args:
+                add_type(ty)
+            for op in block.ops:
+                for _, ty in op.results:
+                    add_type(ty)
+    return tuple(seen)
+
+
+def _validate_seam_configuration(module: MlirModule) -> tuple[int, str]:
+    seam_d: int | None = None
+    seam_mode = "full_batch"
+    for ty in _iter_ltc_types(module):
+        if isinstance(ty, SeamBatchType):
+            validate_seam_mode(ty.mode)
+            if seam_d is None:
+                seam_d = ty.d_s
+            if ty.mode == "refill":
+                seam_mode = "refill"
+    for func in module.functions:
+        for block in func.body.blocks:
+            for op in block.ops:
+                raw_seam_d = _attr_value(op, "seam_d")
+                if (
+                    isinstance(raw_seam_d, int)
+                    and not isinstance(raw_seam_d, bool)
+                    and raw_seam_d > 0
+                    and seam_d is None
+                ):
+                    seam_d = raw_seam_d
+                raw_mode = _attr_value(op, "mode")
+                if isinstance(raw_mode, str) and raw_mode in ("full_batch", "refill"):
+                    validate_seam_mode(raw_mode)
+    if module.policy.batch_commit == "refill_seam_batch":
+        validate_seam_mode("refill_seam_batch")
+    if seam_d is None:
+        seam_d = 1
+    return seam_d, seam_mode
+
+
+def _block_ops_until_branch(block: MlirBlock) -> tuple[list[MlirOp], MlirOp | None]:
+    ops: list[MlirOp] = []
+    for op in block.ops:
+        if op.op_name in CFG_BRANCH_OPS or op.op_name == "func.return":
+            return ops, op
+        if op.op_name in ALLOWED_LTC_OPS:
+            ops.append(op)
+    return ops, None
+
+
+def _select_functions(module: MlirModule, config: SimConfig) -> tuple[MlirFunc, ...]:
+    if config.entry_func is not None:
+        matches = tuple(f for f in module.functions if f.sym_name == config.entry_func)
+        if not matches:
+            raise LtcError.create(
+                ErrorCode.PARSE_MLIR_SYNTAX,
+                "SIM_ENTRY_FUNC",
+                f"Configured entry_func {config.entry_func!r} not found in MLIR module",
+            )
+        return matches
+    return module.functions
+
+
+def _block_local_data(
+    func: MlirFunc,
+    resid_p_cyc: float,
+) -> dict[str, tuple[tuple[MlirOp, ...], MlirOp | None, float, int]]:
+    data: dict[str, tuple[tuple[MlirOp, ...], MlirOp | None, float, int]] = {}
+    for block in func.body.blocks:
+        local_ops, terminator = _block_ops_until_branch(block)
+        local_lat = 0
+        local_err = 0.0
+        for op in local_ops:
+            latency = max(0, _as_int(_attr_value(op, "latency_cyc"), 0))
+            local_lat += latency
+            local_err += max(0.0, _as_float(_attr_value(op, "error_cost"), 0.0))
+        local_score = local_err + float(local_lat) * resid_p_cyc
+        data[block.label] = (tuple(local_ops), terminator, local_score, local_lat)
+    return data
+
+
+def _analyze_cfg(
+    blocks: Mapping[str, MlirBlock],
+    block_data: Mapping[str, tuple[tuple[MlirOp, ...], MlirOp | None, float, int]],
+    entry_label: str,
+) -> tuple[tuple[str, ...], bool]:
+    color: dict[str, int] = {}
+    postorder: list[str] = []
+    has_cycle = False
+    stack: list[tuple[str, int]] = [(entry_label, 0)]
+    color[entry_label] = 1
+    while stack:
+        label, idx = stack[-1]
+        _, terminator, _, _ = block_data[label]
+        succs: tuple[str, ...] = ()
+        if terminator is not None and terminator.op_name != "func.return" and terminator.successors:
+            succs = tuple(s for s in terminator.successors if s in blocks)
+        if idx < len(succs):
+            stack[-1] = (label, idx + 1)
+            succ = succs[idx]
+            succ_color = color.get(succ, 0)
+            if succ_color == 1:
+                has_cycle = True
+            elif succ_color == 0:
+                color[succ] = 1
+                stack.append((succ, 0))
+        else:
+            stack.pop()
+            color[label] = 2
+            postorder.append(label)
+    return tuple(reversed(postorder)), has_cycle
+
+
+def _dag_worst_case_path(
+    rpo: tuple[str, ...],
+    entry_label: str,
+    block_data: Mapping[str, tuple[tuple[MlirOp, ...], MlirOp | None, float, int]],
+) -> _PathPlan:
+    dp_score: dict[str, float] = {}
+    dp_lat: dict[str, int] = {}
+    next_choice: dict[str, str | None] = {}
+    for label in reversed(rpo):
+        _, terminator, local_score, local_lat = block_data[label]
+        if terminator is None or terminator.op_name == "func.return" or not terminator.successors:
+            dp_score[label] = local_score
+            dp_lat[label] = local_lat
+            next_choice[label] = None
+            continue
+        best_succ: str | None = None
+        best_val: tuple[float, int] | None = None
+        for succ in terminator.successors:
+            if succ not in dp_score:
+                continue
+            cand_val = (local_score + dp_score[succ], local_lat + dp_lat[succ])
+            if (
+                best_val is None
+                or cand_val > best_val
+                or (cand_val == best_val and best_succ is not None and succ < best_succ)
+            ):
+                best_val = cand_val
+                best_succ = succ
+        if best_succ is None or best_val is None:
+            dp_score[label] = local_score
+            dp_lat[label] = local_lat
+            next_choice[label] = None
+        else:
+            dp_score[label] = best_val[0]
+            dp_lat[label] = best_val[1]
+            next_choice[label] = best_succ
+    labels: list[str] = []
+    ops: list[MlirOp] = []
+    cur: str | None = entry_label
+    while cur is not None:
+        labels.append(cur)
+        ops.extend(block_data[cur][0])
+        cur = next_choice.get(cur)
+    return _PathPlan(blocks=tuple(labels), ops=tuple(ops))
+
+
+def _cyclic_worst_case_path(
+    entry_label: str,
+    block_data: Mapping[str, tuple[tuple[MlirOp, ...], MlirOp | None, float, int]],
+    plan_horizon: int,
+) -> _PathPlan:
+    _, _, entry_score, entry_lat = block_data[entry_label]
+    nodes: list[tuple[int, str]] = [(-1, entry_label)]
+    cur_layer: dict[tuple[str, int], tuple[float, int]] = {
+        (entry_label, entry_lat): (entry_score, 0)
+    }
+    best_choice: tuple[float, int, int] = (entry_score, entry_lat, 0)
+    max_steps = max(len(block_data) * 2, min(plan_horizon * 2 + len(block_data), 4096))
+
+    def _consider(score: float, lat: int, node_idx: int) -> None:
+        nonlocal best_choice
+        cand = (score, lat)
+        prev = (best_choice[0], best_choice[1])
+        if cand > prev:
+            best_choice = (score, lat, node_idx)
+
+    for _ in range(max_steps):
+        next_layer: dict[tuple[str, int], tuple[float, int]] = {}
+        for (u, cum_lat), (u_score, u_node) in cur_layer.items():
+            _, terminator, _, _ = block_data[u]
+            if (
+                terminator is None
+                or terminator.op_name == "func.return"
+                or not terminator.successors
+            ):
+                _consider(u_score, cum_lat, u_node)
+                continue
+            advanced = False
+            for succ in terminator.successors:
+                if succ not in block_data:
+                    continue
+                _, _, s_score, s_lat = block_data[succ]
+                new_lat = cum_lat + s_lat
+                if new_lat > plan_horizon:
+                    continue
+                advanced = True
+                new_score = u_score + s_score
+                key = (succ, new_lat)
+                existing = next_layer.get(key)
+                if existing is None or new_score > existing[0]:
+                    new_node = len(nodes)
+                    nodes.append((u_node, succ))
+                    next_layer[key] = (new_score, new_node)
+            if not advanced:
+                _consider(u_score, cum_lat, u_node)
+        if not next_layer:
+            break
+        cur_layer = next_layer
+    for (_, cum_lat), (u_score, u_node) in cur_layer.items():
+        _consider(u_score, cum_lat, u_node)
+
+    rev_labels: list[str] = []
+    idx = best_choice[2]
+    while idx >= 0:
+        parent_idx, label = nodes[idx]
+        rev_labels.append(label)
+        idx = parent_idx
+    labels = tuple(reversed(rev_labels))
+    ops: list[MlirOp] = []
+    for label in labels:
+        ops.extend(block_data[label][0])
+    return _PathPlan(blocks=labels, ops=tuple(ops))
+
+
+def _choose_func_worst_case_path(
+    func: MlirFunc,
+    resid_p_cyc: float,
+    *,
+    plan_horizon: int,
+) -> _PathPlan:
+    blocks = {block.label: block for block in func.body.blocks}
+    if not blocks:
+        return _PathPlan(blocks=(), ops=())
+    entry_label = func.body.blocks[0].label
+    block_data = _block_local_data(func, resid_p_cyc)
+    rpo, has_cycle = _analyze_cfg(blocks, block_data, entry_label)
+    if not has_cycle:
+        return _dag_worst_case_path(rpo, entry_label, block_data)
+    return _cyclic_worst_case_path(entry_label, block_data, plan_horizon)
+
+
+def _seeded_path(func: MlirFunc, seed: int, *, plan_horizon: int = 256) -> _PathPlan:
+    blocks = {block.label: block for block in func.body.blocks}
+    if not blocks:
+        return _PathPlan(blocks=(), ops=())
+    entry_label = func.body.blocks[0].label
+    block_data = _block_local_data(func, 0.0)
+    _, has_cycle = _analyze_cfg(blocks, block_data, entry_label)
+    visited: set[str] = set()
+    labels: list[str] = []
+    ops: list[MlirOp] = []
+    label: str | None = entry_label
+    cum_lat = 0
+    steps = 0
+    step_limit = max(len(blocks) * 2, min(plan_horizon * 2 + len(blocks), 4096))
+    mask = (1 << 64) - 1
+    rng_state = seed & mask
+    while label is not None and steps < step_limit:
+        if not has_cycle and label in visited:
+            break
+        block = blocks.get(label)
+        if block is None:
+            break
+        local_ops, terminator, _, local_lat = block_data[label]
+        if steps > 0 and has_cycle and cum_lat + local_lat > plan_horizon:
+            break
+        visited.add(label)
+        labels.append(label)
+        ops.extend(local_ops)
+        cum_lat += local_lat
+        steps += 1
+        if terminator is None or terminator.op_name == "func.return":
+            break
+        successors = terminator.successors
+        if not successors:
+            break
+        if len(successors) == 1:
+            label = successors[0]
+            continue
+        rng_state = (rng_state * 6364136223846793005 + 1442695040888963407) & mask
+        label = successors[rng_state % len(successors)]
+    return _PathPlan(blocks=tuple(labels), ops=tuple(ops))
+
+
+def _planned_ops(path: _PathPlan) -> tuple[_PlannedOp, ...]:
+    planned: list[_PlannedOp] = []
+    for op in path.ops:
+        raw_cid = _attr_value(op, "component_id")
+        if isinstance(raw_cid, bool) or (raw_cid is not None and not isinstance(raw_cid, int)):
+            raise LtcError.create(
+                ErrorCode.SCHEMA_VALIDATION_FAILED,
+                "SIM_INPUT",
+                f"Operation {op.op_name!r} has invalid component_id={raw_cid!r}",
+            )
+        cid = 0 if raw_cid is None else int(raw_cid)
+        if cid < 0 or cid > MAX_SAFE_INT:
+            raise LtcError.create(
+                ErrorCode.SCHEMA_VALIDATION_FAILED,
+                "SIM_INPUT",
+                f"Operation {op.op_name!r} has out-of-range component_id={cid}",
+            )
+        planned.append(
+            _PlannedOp(
+                op_name=op.op_name,
+                latency_cyc=max(0, _as_int(_attr_value(op, "latency_cyc"), 0)),
+                error_cost=max(0.0, _as_float(_attr_value(op, "error_cost"), 0.0)),
+                eps_suffix=max(0.0, _as_float(_attr_value(op, "eps_suffix"), 0.0)),
+                component_id=cid,
+            )
+        )
+    return tuple(planned)
+
+
+def _witness_mapping(
+    witness_json: str | Mapping[str, object] | None,
+) -> tuple[str | None, dict[str, object]]:
+    if witness_json is None:
+        return None, {}
+    if isinstance(witness_json, str):
+        witness_text = witness_json
+        try:
+            loaded_obj: object = json.loads(witness_text)
+        except json.JSONDecodeError:
+            loaded_obj = {}
+    else:
+        loaded_obj = dict(witness_json)
+        witness_text = json.dumps(loaded_obj, separators=(",", ":"), ensure_ascii=False)
+    witness_map: dict[str, object] = loaded_obj if isinstance(loaded_obj, dict) else {}
+    return witness_text, witness_map
+
+
+def _witness_entry_suffix(witness_map: Mapping[str, object]) -> float | None:
+    selected = witness_map.get("selected")
+    if not isinstance(selected, Mapping):
+        return None
+    arithmetic = selected.get("arithmetic")
+    if not isinstance(arithmetic, Mapping):
+        return None
+    raw = arithmetic.get("program_eps_suffix_entry")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    return None
+
+
+def _validate_nonneg_int(value: object, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > MAX_SAFE_INT:
+        raise ValueError(f"{name} must be a non-negative integer within I-JSON bounds")
+
+
+def _validate_pos_int(value: object, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > MAX_SAFE_INT:
+        raise ValueError(f"{name} must be a positive integer within I-JSON bounds")
+
+
+def _validate_nonneg_finite(value: object, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number")
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows binary64 float bounds: {value!r}") from exc
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+
+
+def _validate_stress_event(event: object) -> None:
+    if not isinstance(
+        event,
+        (
+            VerdictOntimeEvent,
+            VerdictLateEvent,
+            DefectEvent,
+            HeadroomExhaustedEvent,
+            EpochRequestEvent,
+            EpochCommitEvent,
+            ProfileMismatchEvent,
+            WaitTimeoutEvent,
+            RerouteCompleteEvent,
+            ResetCompleteEvent,
+            Tier1DiscardEvent,
+            HeraldEvent,
+            BufferTickEvent,
+            CommitSeamEvent,
+        ),
+    ):
+        raise TypeError(f"Unsupported simulator event type: {type(event).__name__}")
+    _validate_nonneg_int(event.cycle, f"{type(event).__name__}.cycle")
+    if isinstance(event, (VerdictOntimeEvent, VerdictLateEvent)):
+        _validate_nonneg_int(event.component_id, f"{type(event).__name__}.component_id")
+        _validate_nonneg_int(event.w, f"{type(event).__name__}.w")
+        if not isinstance(event.delta, tuple):
+            raise ValueError(f"{type(event).__name__}.delta must be a tuple of integers")
+        for q in event.delta:
+            _validate_nonneg_int(q, f"{type(event).__name__}.delta[]")
+    elif isinstance(event, DefectEvent):
+        _validate_nonneg_int(event.component_id, "DefectEvent.component_id")
+        _validate_pos_int(event.cluster_size, "DefectEvent.cluster_size")
+        if not isinstance(event.delta_new, tuple):
+            raise ValueError("DefectEvent.delta_new must be a tuple of integers")
+        if event.fault_class not in ("ancilla", "coupler", "data"):
+            raise ValueError(f"Invalid DefectEvent.fault_class: {event.fault_class!r}")
+        if event.slot_phase not in (None, "ISOLATED", "MERGE_COMMITTED", "ENTANGLED"):
+            raise ValueError(f"Invalid DefectEvent.slot_phase: {event.slot_phase!r}")
+        if not isinstance(event.confined_to_ancilla, bool) or not isinstance(event.separable, bool):
+            raise ValueError("DefectEvent boolean flags must be bool")
+        for q in event.delta_new:
+            _validate_nonneg_int(q, "DefectEvent.delta_new[]")
+        if event.slot_id is not None:
+            _validate_nonneg_int(event.slot_id, "DefectEvent.slot_id")
+    elif isinstance(event, HeadroomExhaustedEvent):
+        _validate_nonneg_int(event.component_id, "HeadroomExhaustedEvent.component_id")
+    elif isinstance(event, EpochRequestEvent):
+        _validate_nonneg_int(event.component_id, "EpochRequestEvent.component_id")
+        _validate_nonneg_int(event.epoch_id, "EpochRequestEvent.epoch_id")
+        validate_open_windows(event.open_windows, "EpochRequestEvent.open_windows")
+    elif isinstance(event, EpochCommitEvent):
+        _validate_nonneg_int(event.component_id, "EpochCommitEvent.component_id")
+        _validate_nonneg_int(event.epoch_id, "EpochCommitEvent.epoch_id")
+        _validate_nonneg_finite(event.tier2_debit, "EpochCommitEvent.tier2_debit")
+        validate_open_windows(event.timed_out_windows, "EpochCommitEvent.timed_out_windows")
+    elif isinstance(event, ProfileMismatchEvent):
+        _validate_nonneg_int(event.component_id, "ProfileMismatchEvent.component_id")
+        if not isinstance(event.faster, bool) or not isinstance(event.latency_regressed, bool):
+            raise ValueError("ProfileMismatchEvent.faster and latency_regressed must be bool")
+        if not isinstance(event.new_profile_hash, str) or not event.new_profile_hash:
+            raise ValueError("ProfileMismatchEvent.new_profile_hash must be a non-empty str")
+        _validate_pos_int(event.new_D_buf_cyc, "ProfileMismatchEvent.new_D_buf_cyc")
+        _validate_nonneg_int(
+            event.oldest_open_window_depth,
+            "ProfileMismatchEvent.oldest_open_window_depth",
+        )
+    elif isinstance(event, WaitTimeoutEvent):
+        _validate_nonneg_int(event.component_id, "WaitTimeoutEvent.component_id")
+        if not isinstance(event.reason, str):
+            raise ValueError("WaitTimeoutEvent.reason must be str")
+        if not isinstance(event.confined, bool):
+            raise ValueError("WaitTimeoutEvent.confined must be bool")
+    elif isinstance(event, (RerouteCompleteEvent, ResetCompleteEvent)):
+        _validate_nonneg_int(event.component_id, f"{type(event).__name__}.component_id")
+    elif isinstance(event, Tier1DiscardEvent):
+        _validate_nonneg_int(event.component_id, "Tier1DiscardEvent.component_id")
+        _validate_nonneg_int(event.slot_id, "Tier1DiscardEvent.slot_id")
+        if event.phase not in ("ISOLATED", "MERGE_COMMITTED", "ENTANGLED"):
+            raise ValueError(f"Invalid Tier1DiscardEvent.phase: {event.phase!r}")
+    elif isinstance(event, HeraldEvent):
+        if isinstance(event.f0, bool) or not isinstance(event.f0, (int, float)):
+            raise ValueError("HeraldEvent.f0 must be a numeric int or float")
+        if event.slot_id is not None:
+            _validate_nonneg_int(event.slot_id, "HeraldEvent.slot_id")
+    elif isinstance(event, CommitSeamEvent):
+        _validate_pos_int(event.seam_d, "CommitSeamEvent.seam_d")
+        _validate_nonneg_int(event.component_id, "CommitSeamEvent.component_id")
+
+
+def _normalize_stress_events(
+    stress_events: Iterable[ScheduledStressEvent | tuple[int, SimEvent]],
+) -> tuple[ScheduledStressEvent, ...]:
+    normalized: list[ScheduledStressEvent] = []
+    seen_herald_slots: set[int] = set()
+    for item in stress_events:
+        if isinstance(item, ScheduledStressEvent):
+            _validate_nonneg_int(item.cycle, "ScheduledStressEvent.cycle")
+            _validate_stress_event(item.event)
+            stamped = (
+                item.event
+                if item.event.cycle == item.cycle
+                else replace(item.event, cycle=item.cycle)
+            )
+            if isinstance(stamped, HeraldEvent) and stamped.slot_id is not None:
+                if stamped.slot_id in seen_herald_slots:
+                    raise ValueError(
+                        f"Duplicate HeraldEvent.slot_id {stamped.slot_id} in stress_events"
+                    )
+                seen_herald_slots.add(stamped.slot_id)
+            normalized.append(ScheduledStressEvent(cycle=item.cycle, event=stamped))
+        elif isinstance(item, tuple) and len(item) == 2:
+            cycle_obj, event_obj = item
+            _validate_nonneg_int(cycle_obj, "stress_events cycle")
+            _validate_stress_event(event_obj)
+            stamped = (
+                event_obj if event_obj.cycle == cycle_obj else replace(event_obj, cycle=cycle_obj)
+            )
+            if isinstance(stamped, HeraldEvent) and stamped.slot_id is not None:
+                if stamped.slot_id in seen_herald_slots:
+                    raise ValueError(
+                        f"Duplicate HeraldEvent.slot_id {stamped.slot_id} in stress_events"
+                    )
+                seen_herald_slots.add(stamped.slot_id)
+            normalized.append(ScheduledStressEvent(cycle=cycle_obj, event=stamped))
+        else:
+            raise TypeError(
+                "stress_events entries must be ScheduledStressEvent or (cycle, event) pairs"
+            )
+    return tuple(normalized)
+
+
+class _SimRuntime:
+    def __init__(
+        self,
+        module: MlirModule,
+        witness_map: Mapping[str, object],
+        config: SimConfig,
+        planned: tuple[_PlannedOp, ...],
+        seam_d: int,
+        seam_mode: str,
+        *,
+        witness_verified: bool = False,
+        qir_verified: bool = False,
+        reserved_slot_ids: Iterable[int] = (),
+    ) -> None:
+        self.module = module
+        self.config = config
+        self.planned = planned
+        self.seam_d = seam_d
+        self.seam_mode = seam_mode
+        self.witness_verified = witness_verified
+        self.qir_verified = qir_verified
+        self.incidents: list[Incident] = []
+        self.guard_violations: list[GuardViolation] = []
+        self.effects: list[SimEffectRecord] = []
+        self.pending_epoch_requests: list[tuple[int, EpochRequestEvent]] = []
+        self.scheduler = SimScheduler()
+        self.buffer = BufferManager(
+            module.policy,
+            module.profile.tau_se_ns,
+            distillation_ratio=config.distillation_ratio,
+            mode="full_batch",
+            reserved_slot_ids=reserved_slot_ids,
+        )
+        self.fence = EpochFence(module.admitted.admitted_d, module.admitted.D_buf_cyc)
+        self.fence_owner: int | None = None
+        self.fence_commit_pending_until: int | None = None
+        self.fence_commit_owner: int | None = None
+        self.fence_active_epoch_id: int | None = None
+        self._auth_commit_event: EpochCommitEvent | None = None
+        self.executed_epochs_committed: int = 0
+        self.context = TransitionContext(
+            envelope=module.envelope,
+            policy=module.policy,
+            profile=module.profile,
+            admitted=module.admitted,
+            templates=module.template_lut,
+            active_patches=module.active_patches,
+            resid_template_id=module.resid_tmpl_id,
+        )
+        self.templates_by_id = {entry.id: entry for entry in module.template_lut}
+        self.resid_template = self.templates_by_id[module.resid_tmpl_id]
+        self.resid_p_cyc = float(module.active_patches) * self.resid_template.p_cyc
+        self.entry_suffix = _witness_entry_suffix(witness_map)
+        self.components: dict[int, ComponentState] = {}
+        self.queues: dict[int, list[_QueuedAction]] = {}
+        for comp_id in sorted({op.component_id for op in planned} or {0}):
+            self.components[comp_id] = self._initial_component(comp_id)
+            self.queues[comp_id] = []
+        self.planned_end_cycle = sum(op.latency_cyc for op in planned)
+        self.planned_start_cycles: tuple[int, ...] = tuple(
+            sum(op.latency_cyc for op in planned[:idx]) for idx in range(len(planned))
+        )
+        self.total_cycles = 0
+        self.truncated = False
+
+    def _initial_component(self, component_id: int) -> ComponentState:
+        template = self.resid_template
+        eps_suffix = self.entry_suffix if self.entry_suffix is not None else 0.0
+        return ComponentState(
+            component_id=component_id,
+            state="RUNNING",
+            eps_remaining=self.module.budget.eps_max,
+            delta=(),
+            residual_delta=(),
+            active_template_id=template.id,
+            d_eff=template.d_eff,
+            p_cyc=template.p_cyc,
+            w_cut=template.w_cut,
+            t_dec_ns=template.t_dec_ns,
+            eps_suffix=eps_suffix,
+            n_idle_cyc=0,
+            d_buf_effective=self.module.admitted.D_buf_cyc,
+            pending_delta=None,
+        )
+
+    def _record_transition(
+        self,
+        cycle: int,
+        component_id: int,
+        result: TransitionResult,
+    ) -> None:
+        self.incidents.extend(result.incidents)
+        self.guard_violations.extend(result.guard_violations)
+        for eff in result.effects:
+            self.effects.append(SimEffectRecord(cycle=cycle, component_id=component_id, effect=eff))
+
+    def _ensure_component(self, component_id: int) -> ComponentState:
+        if component_id not in self.components:
+            self.components[component_id] = self._initial_component(component_id)
+            self.queues.setdefault(component_id, [])
+        return self.components[component_id]
+
+    def _is_fence_busy(self) -> bool:
+        return self.fence.state == "DRAINING" or self.fence_commit_pending_until is not None
+
+    def _dispatch_next_pending_epoch(self, cycle: int) -> None:
+        while not self._is_fence_busy() and self.pending_epoch_requests:
+            next_cid, next_req = self.pending_epoch_requests.pop(0)
+            if self.components[next_cid].state == "ABORTED":
+                continue
+            self.scheduler.schedule_event(cycle, replace(next_req, cycle=cycle))
+            break
+
+    def _execute_commit_seam(self, cycle: int, event: CommitSeamEvent) -> None:
+        try:
+            commit_res = self.buffer.try_commit_full_batch(event.seam_d, cycle)
+        except LtcError as exc:
+            if not self._record_guard_from_error(cycle, exc):
+                raise
+            return
+        eff = "SEAM_BATCH_COMMITTED" if commit_res.committed else "SEAM_BATCH_DEFERRED"
+        self.effects.append(
+            SimEffectRecord(cycle=cycle, component_id=event.component_id, effect=eff)
+        )
+
+    def _drain_queue(self, cycle: int, component_id: int) -> None:
+        queue = self.queues.setdefault(component_id, [])
+        while queue:
+            state = self.components[component_id]
+            if state.state not in ("RUNNING", "DEGRADED"):
+                return
+            item = queue.pop(0)
+            if isinstance(item, _PlannedOpStartEvent):
+                self._execute_op_start(cycle, item.op)
+                continue
+            drained_event = item if item.cycle == cycle else replace(item, cycle=cycle)
+            if isinstance(drained_event, CommitSeamEvent):
+                applied = self._apply_component_event(cycle, drained_event)
+                if applied:
+                    self._execute_commit_seam(cycle, drained_event)
+                continue
+            self._apply_component_event(cycle, drained_event)
+
+    def _apply_component_event(self, cycle: int, event: SimEvent) -> bool:
+        stamped_event = event if event.cycle == cycle else replace(event, cycle=cycle)
+        component_id = int(getattr(stamped_event, "component_id", 0))
+        if component_id not in self.components:
+            self._ensure_component(component_id)
+        state = self.components[component_id]
+        if (
+            isinstance(stamped_event, EpochRequestEvent)
+            and self._is_fence_busy()
+            and state.state in ("RUNNING", "DEGRADED")
+        ):
+            self.pending_epoch_requests.append((component_id, stamped_event))
+            self.effects.append(
+                SimEffectRecord(
+                    cycle=cycle,
+                    component_id=component_id,
+                    effect="EPOCH_REQUEST_QUEUED",
+                )
+            )
+            return False
+        if isinstance(stamped_event, EpochCommitEvent):
+            is_auth = stamped_event is self._auth_commit_event
+            if not is_auth:
+                if state.state != "FENCED":
+                    return False
+                if stamped_event.cycle % self.module.admitted.admitted_d != 0:
+                    self.guard_violations.append(
+                        GuardViolation(
+                            cycle=cycle,
+                            code=ErrorCode.SIM_EPOCH_FENCE_UNALIGNED,
+                            message=(
+                                f"Injected AWG commit at cycle {stamped_event.cycle} is not a "
+                                f"multiple of admitted_d={self.module.admitted.admitted_d}"
+                            ),
+                        )
+                    )
+                    return False
+                self.guard_violations.append(
+                    GuardViolation(
+                        cycle=cycle,
+                        code=ErrorCode.SIM_EPOCH_UNAUTHORIZED_COMMIT,
+                        message=(
+                            f"Unauthorized EpochCommitEvent at cycle {stamped_event.cycle} for "
+                            f"component {component_id} epoch {stamped_event.epoch_id} cannot "
+                            "bypass active EpochFence"
+                        ),
+                    )
+                )
+                return False
+        if (
+            isinstance(stamped_event, EpochRequestEvent)
+            and not self._is_fence_busy()
+            and state.state in ("RUNNING", "DEGRADED")
+        ):
+            resolved_epoch_id = (
+                stamped_event.epoch_id if stamped_event.epoch_id != 0 else self.fence.epoch_id
+            )
+            stamped_event = replace(stamped_event, epoch_id=resolved_epoch_id)
+        previous_state = state.state
+        result = transition(state, stamped_event, self.context)
+        self._record_transition(cycle, component_id, result)
+        self.components[component_id] = result.state
+        queue = self.queues.setdefault(component_id, [])
+        if result.queued_events:
+            queue.extend(result.queued_events)
+        if (
+            isinstance(stamped_event, EpochCommitEvent)
+            and stamped_event is self._auth_commit_event
+            and not result.guard_violations
+            and not result.queued_events
+            and (
+                previous_state == "ABORTED"
+                or any(eff.startswith("EPOCH_COMMITTED:") for eff in result.effects)
+                or result.state.state == "ABORTED"
+            )
+        ):
+            if any(eff.startswith("EPOCH_COMMITTED:") for eff in result.effects):
+                self.executed_epochs_committed += 1
+                if self.fence.has_pending_commit:
+                    self.fence.commit_scheduled_epoch(cycle)
+            else:
+                self.fence.abandon_scheduled_epoch()
+            self.fence_commit_pending_until = None
+            self.fence_commit_owner = None
+            self.fence_active_epoch_id = None
+            self._auth_commit_event = None
+        if (
+            isinstance(stamped_event, EpochRequestEvent)
+            and result.state.state == "FENCED"
+            and previous_state != "FENCED"
+            and not result.queued_events
+        ):
+            self.fence.request_epoch(cycle, stamped_event.open_windows)
+            self.fence_owner = component_id
+            self.fence_active_epoch_id = stamped_event.epoch_id
+        return previous_state != "ABORTED" and not bool(result.queued_events)
+
+    def _handle_component_event(self, cycle: int, event: SimEvent) -> None:
+        self._apply_component_event(cycle, event)
+        component_id = int(getattr(event, "component_id", 0))
+        if self.components[component_id].state in ("RUNNING", "DEGRADED") and self.queues.get(
+            component_id
+        ):
+            self._drain_queue(cycle, component_id)
+        self._dispatch_next_pending_epoch(cycle)
+
+    def _record_guard_from_error(self, cycle: int, exc: LtcError) -> bool:
+        recorded = False
+        for diag in exc.diagnostics:
+            if diag.code in (
+                ErrorCode.SIM_SEAM_STARVATION,
+                ErrorCode.SIM_EPOCH_FENCE_UNALIGNED,
+                ErrorCode.SIM_TIER1_AFTER_COMMIT,
+            ):
+                self.guard_violations.append(
+                    GuardViolation(cycle=cycle, code=diag.code, message=diag.message)
+                )
+                recorded = True
+        return recorded
+
+    def _process_event(self, cycle: int, event: SimEvent) -> None:
+        stamped = event if event.cycle == cycle else replace(event, cycle=cycle)
+        if isinstance(stamped, HeraldEvent):
+            herald_res = self.buffer.herald_pair(stamped.f0, cycle, slot_id=stamped.slot_id)
+            if not herald_res.accepted:
+                self.effects.append(
+                    SimEffectRecord(
+                        cycle=cycle,
+                        component_id=0,
+                        effect="SIM_PAIR_BELOW_DISCARD",
+                    )
+                )
+            return
+        if isinstance(stamped, BufferTickEvent):
+            self.buffer.buffer_tick(cycle)
+            return
+        if isinstance(stamped, CommitSeamEvent):
+            comp_id = stamped.component_id
+            state = self._ensure_component(comp_id)
+            if state.state == "ABORTED":
+                self._handle_component_event(cycle, stamped)
+                return
+            queue = self.queues.setdefault(comp_id, [])
+            if state.state in ("FENCED", "REROUTING", "RESETTING") or queue:
+                self._apply_component_event(cycle, stamped)
+                return
+            if self._apply_component_event(cycle, stamped):
+                self._execute_commit_seam(cycle, stamped)
+            return
+        self._handle_component_event(cycle, stamped)
+
+    def _poll_fence(self, cycle: int) -> bool:
+        if self.fence.state != "DRAINING":
+            return False
+        try:
+            completion = self.fence.try_complete_epoch(cycle)
+        except LtcError as exc:
+            if not self._record_guard_from_error(cycle, exc):
+                raise
+            return False
+        if completion is None:
+            return False
+        owner = self.fence_owner if self.fence_owner is not None else 0
+        emit_epoch_id = (
+            completion.epoch_id
+            if self.fence_active_epoch_id is None
+            else self.fence_active_epoch_id
+        )
+        self.fence_owner = None
+        self.fence_commit_owner = owner
+        self.fence_commit_pending_until = completion.commit_cycle
+        commit_event = EpochCommitEvent(
+            cycle=completion.commit_cycle,
+            component_id=owner,
+            epoch_id=emit_epoch_id,
+            tier2_debit=completion.tier2_debit,
+            timed_out_windows=completion.timed_out_windows,
+        )
+        self._auth_commit_event = commit_event
+        self.scheduler.schedule_event(max(cycle, completion.commit_cycle), commit_event)
+        return completion.commit_cycle <= cycle
+
+    def _poll_merges(self, cycle: int) -> None:
+        try:
+            self.buffer.check_active_merges(cycle)
+        except LtcError as exc:
+            if not self._record_guard_from_error(cycle, exc):
+                raise
+            self.buffer.active_merges.clear()
+
+    def _execute_op_start(self, cycle: int, op: _PlannedOp) -> None:
+        state = self._ensure_component(op.component_id)
+        if state.state == "ABORTED":
+            return
+        updated = state
+        if op.eps_suffix != updated.eps_suffix:
+            updated = replace(updated, eps_suffix=op.eps_suffix)
+        if op.error_cost > 0.0:
+            new_eps = max(0.0, updated.eps_remaining - op.error_cost)
+            updated = replace(updated, eps_remaining=new_eps)
+        self.components[op.component_id] = updated
+        if updated.eps_remaining <= updated.eps_suffix:
+            self._handle_component_event(
+                cycle,
+                HeadroomExhaustedEvent(cycle=cycle, component_id=op.component_id),
+            )
+            return
+
+    def _apply_op_start(self, cycle: int, op: _PlannedOp) -> None:
+        state = self._ensure_component(op.component_id)
+        if state.state == "ABORTED":
+            return
+        queue = self.queues.setdefault(op.component_id, [])
+        if state.state in ("FENCED", "REROUTING", "RESETTING") or queue:
+            queue.append(_PlannedOpStartEvent(cycle=cycle, component_id=op.component_id, op=op))
+            self.effects.append(
+                SimEffectRecord(
+                    cycle=cycle,
+                    component_id=op.component_id,
+                    effect="OP_START_QUEUED",
+                )
+            )
+            return
+        self._execute_op_start(cycle, op)
+
+    def _schedule_cycle_cycle(self, cycle: int, op_cursor: int) -> int:
+        while op_cursor < len(self.planned):
+            if self.planned_start_cycles[op_cursor] != cycle:
+                break
+            self._apply_op_start(cycle, self.planned[op_cursor])
+            op_cursor += 1
+        return op_cursor
+
+    def _schedule_auto_events(self, cycle: int) -> None:
+        if cycle < self.planned_end_cycle:
+            for comp_id in sorted(self.components):
+                state = self.components[comp_id]
+                if state.state in ("RUNNING", "DEGRADED", "FENCED"):
+                    self.scheduler.schedule_event(
+                        cycle,
+                        VerdictOntimeEvent(
+                            cycle=cycle,
+                            component_id=comp_id,
+                            delta=state.delta,
+                            w=0,
+                        ),
+                    )
+        all_aborted = all(state.state == "ABORTED" for state in self.components.values())
+        if not all_aborted and any(
+            slot.state in ("HERALDED_DIRECT", "HERALDED_DISTILL")
+            for slot in self.buffer.slots.values()
+        ):
+            self.scheduler.schedule_event(cycle, BufferTickEvent(cycle=cycle))
+
+    def run(
+        self,
+        stress_events: tuple[ScheduledStressEvent, ...],
+        max_cycles: int | None,
+    ) -> None:
+        for stress_item in stress_events:
+            self.scheduler.schedule_event(stress_item.cycle, stress_item.event)
+        max_stress_cycle = max((item.cycle for item in stress_events), default=0)
+        epoch_requests = sum(
+            1 for item in stress_events if isinstance(item.event, EpochRequestEvent)
+        )
+        epoch_margin = max(1, epoch_requests) * (
+            self.module.admitted.D_buf_cyc + self.module.admitted.admitted_d
+        )
+        default_limit = max(self.planned_end_cycle, max_stress_cycle + 1, 1) + epoch_margin + 1024
+        limit = default_limit if max_cycles is None else max_cycles
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("max_cycles must be a non-negative integer or None")
+        op_cursor = 0
+        cycle = 0
+        finished = False
+        while cycle < limit:
+            op_cursor = self._schedule_cycle_cycle(cycle, op_cursor)
+            self._schedule_auto_events(cycle)
+            self._dispatch_next_pending_epoch(cycle)
+            while True:
+                batch = self.scheduler.pop_batch_at_cycle(cycle)
+                if batch:
+                    for scheduled_event in batch:
+                        self._process_event(cycle, scheduled_event.event)
+                    self._poll_fence(cycle)
+                    self._poll_merges(cycle)
+                    continue
+                self._poll_fence(cycle)
+                self._poll_merges(cycle)
+                if self.scheduler.peek_cycle() == cycle:
+                    continue
+                break
+            self.total_cycles = cycle + 1
+            all_aborted = all(state.state == "ABORTED" for state in self.components.values())
+            if (
+                not self._is_fence_busy()
+                and not self.pending_epoch_requests
+                and len(self.scheduler) == 0
+                and len(self.buffer.active_merges) == 0
+                and (
+                    all_aborted
+                    or (
+                        cycle + 1 >= self.planned_end_cycle
+                        and cycle + 1 >= max(self.planned_end_cycle, max_stress_cycle + 1)
+                    )
+                )
+            ):
+                finished = True
+                break
+            cycle += 1
+        if not finished and (
+            len(self.scheduler) > 0
+            or self.total_cycles < self.planned_end_cycle
+            or self._is_fence_busy()
+            or bool(self.pending_epoch_requests)
+            or len(self.buffer.active_merges) > 0
+        ):
+            self.truncated = True
+
+    def build_result(self, witness_map: Mapping[str, object]) -> SimulationResult:
+        final_states = tuple(self.components[cid] for cid in sorted(self.components))
+        eps_final = min((state.eps_remaining for state in final_states), default=0.0)
+        if eps_final < 0.0:
+            eps_final = 0.0
+        accumulated = max(0.0, float(self.module.budget.eps_max) - eps_final)
+        tier4_abort = any(state.state == "ABORTED" for state in final_states)
+        verdict = "PASS"
+        if self.guard_violations or self.truncated:
+            verdict = "FAIL"
+        elif tier4_abort:
+            verdict = "ABORTED"
+        witness_hash_obj = witness_map.get("witness_hash")
+        witness_hash = (
+            witness_hash_obj
+            if isinstance(witness_hash_obj, str) and witness_hash_obj
+            else (self.module.admitted.witness_hash or "unstamped")
+        )
+        input_snapshot: dict[str, JsonValue] = {
+            "profile_hash": self.module.profile.profile_hash,
+            "witness_hash": witness_hash,
+            "admitted_d": self.module.admitted.admitted_d,
+            "admitted_pool": self.module.admitted.admitted_pool,
+            "D_buf_cyc": self.module.admitted.D_buf_cyc,
+            "T_prog_cyc": self.module.admitted.T_prog_cyc,
+            "eps_max": self.module.budget.eps_max,
+            "eps_wc": self.module.admitted.eps_wc,
+            "eps_slack": self.module.admitted.eps_slack,
+            "seam_d": self.seam_d,
+            "seam_mode": "full_batch",
+            "branch_policy": self.config.branch_policy,
+            "seed": self.config.seed,
+            "distillation_ratio": self.config.distillation_ratio,
+        }
+        live_slots = tuple(
+            slot
+            for _, slot in sorted(self.buffer.slots.items())
+            if slot.state in ("HERALDED_DIRECT", "HERALDED_DISTILL")
+        )
+        return SimulationResult(
+            sim_version="1.0",
+            verdict=verdict,
+            input_snapshot=input_snapshot,
+            total_cycles=self.total_cycles,
+            eps_remaining_final=eps_final,
+            accumulated_hazards=accumulated,
+            incidents=tuple(self.incidents),
+            guard_violations=tuple(self.guard_violations),
+            final_component_states=final_states,
+            summary_counts=buffer_summary_counts(self.buffer),
+            buffer_counters=buffer_summary_counts(self.buffer),
+            epochs_committed=self.executed_epochs_committed,
+            active_merges_at_end=len(self.buffer.active_merges),
+            effects=tuple(self.effects),
+            live_buffer_slots=live_slots,
+            witness_verified=self.witness_verified,
+            qir_verified=self.qir_verified,
+        )
+
+
+_DEFAULT_SIM_CONFIG = SimConfig()
+
+
+def simulate(
+    mlir_text: str,
+    witness_json: str | Mapping[str, object] | None = None,
+    *,
+    qir_text: str | None = None,
+    require_witness: bool = False,
+    stress_events: Iterable[ScheduledStressEvent | tuple[int, SimEvent]] = (),
+    config: SimConfig = _DEFAULT_SIM_CONFIG,
+    max_cycles: int | None = None,
+) -> SimulationResult:
+    """Run the Milestone 5a discrete-event runtime supervisor core."""
+    if max_cycles is not None and (
+        isinstance(max_cycles, bool) or not isinstance(max_cycles, int) or max_cycles < 0
+    ):
+        raise ValueError("max_cycles must be a non-negative integer or None")
+    witness_text, witness_map = _witness_mapping(witness_json)
+    if require_witness and witness_text is None:
+        raise LtcError.create(
+            ErrorCode.V10A_WITNESS_HASH_MISMATCH,
+            "V10a",
+            "Witness JSON is required when simulate(..., require_witness=True)",
+        )
+    if qir_text is not None and witness_text is None:
+        raise LtcError.create(
+            ErrorCode.V10B_SCOPE_MISMATCH,
+            "V10b",
+            "QIR verification in simulate() requires witness_json so V10b QIR parity can run",
+        )
+    verification = verify_artifacts(
+        mlir_text,
+        witness_text=witness_text,
+        qir_text=qir_text,
+    )
+    if not verification.passed:
+        first = verification.diagnostics[0]
+        raise LtcError(first, extra_diagnostics=verification.diagnostics[1:])
+    module = parse_mlir(mlir_text)
+    seam_d, seam_mode = _validate_seam_configuration(module)
+    resid_template = next(
+        entry for entry in module.template_lut if entry.id == module.resid_tmpl_id
+    )
+    resid_p_cyc = float(module.active_patches) * resid_template.p_cyc
+    selected_funcs = _select_functions(module, config)
+    plan_horizon = (
+        max(0, min(max_cycles, 4096))
+        if max_cycles is not None
+        else max(module.admitted.D_buf_cyc * 4, 256)
+    )
+    planned_ops_list: list[_PlannedOp] = []
+    for func in selected_funcs:
+        if config.branch_policy == "worst_case":
+            chosen_path = _choose_func_worst_case_path(
+                func,
+                resid_p_cyc,
+                plan_horizon=plan_horizon,
+            )
+        else:
+            chosen_path = _seeded_path(func, config.seed, plan_horizon=plan_horizon)
+        planned_ops_list.extend(_planned_ops(chosen_path))
+    planned = tuple(planned_ops_list)
+    stress = _normalize_stress_events(stress_events)
+    reserved_slot_ids = tuple(
+        item.event.slot_id
+        for item in stress
+        if isinstance(item.event, HeraldEvent) and item.event.slot_id is not None
+    )
+    runtime = _SimRuntime(
+        module,
+        witness_map,
+        config,
+        planned,
+        seam_d,
+        seam_mode,
+        witness_verified=(
+            witness_text is not None
+            and verification.passed
+            and verification.computed_witness_hash is not None
+        ),
+        qir_verified=(
+            qir_text is not None
+            and verification.passed
+            and verification.computed_qir_hash is not None
+        ),
+        reserved_slot_ids=reserved_slot_ids,
+    )
+    runtime.run(stress, max_cycles)
+    result = runtime.build_result(witness_map)
+    schema_diag = validate_sim_audit_log_schema(result.to_audit_log())
+    if schema_diag is not None:
+        raise LtcError(schema_diag)
+    return result

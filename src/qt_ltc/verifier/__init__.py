@@ -21,6 +21,7 @@ from qt_ltc.verifier.checks_static import (
 )
 from qt_ltc.verifier.checks_witness import check_witness_invariants
 from qt_ltc.verifier.engine import (
+    validate_sim_audit_log_schema,
     validate_witness_bundle_schema,
     verify_artifacts,
     verify_files,
@@ -45,6 +46,7 @@ __all__ = [
     "validate_hazard_preconditions",
     "validate_op_allowlist",
     "validate_resid_template",
+    "validate_sim_audit_log_schema",
     "validate_template_lut",
     "validate_witness_bundle_schema",
     "verify_artifacts",

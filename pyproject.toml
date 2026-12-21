@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "hypothesis>=6.100.0,<7.0.0",
     "mypy>=1.13.0,<2.0.0",
     "pytest>=8.3.0,<9.0.0",
     "ruff>=0.8.0,<1.0.0",
@@ -39,6 +40,7 @@ packages = [
     "qt_ltc.core",
     "qt_ltc.physics",
     "qt_ltc.qir",
+    "qt_ltc.sim",
     "qt_ltc.verifier",
     "qt_ltc._schemas",
 ]

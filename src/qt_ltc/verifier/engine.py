@@ -4,7 +4,7 @@ import importlib.resources
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
@@ -13,10 +13,11 @@ from qt_ltc.core.errors import Diagnostic, ErrorCode, LtcError, VerificationResu
 from qt_ltc.core.jcs_hash import JsonValue, sha256_bytes
 from qt_ltc.core.mlir_parser import parse_mlir
 from qt_ltc.core.model import MlirModule
-from qt_ltc.qir.model import QirModuleBundle
-from qt_ltc.qir.projector import extract_qir_bundle, projection_to_dict
 from qt_ltc.verifier.checks_static import check_static_invariants
 from qt_ltc.verifier.checks_witness import check_witness_invariants
+
+if TYPE_CHECKING:
+    from qt_ltc.qir.model import QirModuleBundle
 
 _MAX_VALIDATOR_CACHE = 8
 _VALIDATOR_CACHE: dict[str, Draft202012Validator] = {}
@@ -113,6 +114,20 @@ def validate_witness_bundle_schema(
     )
 
 
+def validate_sim_audit_log_schema(
+    audit_log: Mapping[str, JsonValue],
+    *,
+    schema_path: Path | None = None,
+) -> Diagnostic | None:
+    """Validate a simulator audit log dictionary against sim_audit_log.schema.json."""
+    return _validate_with_schema(
+        audit_log,
+        schema_name="sim_audit_log.schema.json",
+        explicit_path=schema_path,
+        root_loc="sim_audit_log",
+    )
+
+
 def _extract_witness_k_merges(witness: Mapping[str, JsonValue] | None) -> int | None:
     if witness is None:
         return None
@@ -143,6 +158,8 @@ def verify_parsed(
     diags: list[Diagnostic] = []
 
     if qir_bundle is not None:
+        from qt_ltc.qir.projector import projection_to_dict
+
         qir_diag = _validate_with_schema(
             projection_to_dict(qir_bundle.projection),
             schema_name="qir_projection.schema.json",
@@ -212,6 +229,8 @@ def verify_artifacts(
 
     qir_bundle: QirModuleBundle | None = None
     if qir_text is not None:
+        from qt_ltc.qir.projector import extract_qir_bundle
+
         try:
             qir_bundle = extract_qir_bundle(qir_text)
         except LtcError as exc:

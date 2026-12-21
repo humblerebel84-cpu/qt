@@ -3,18 +3,20 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from qt_ltc.core.constants import compute_t_expire_cyc
 from qt_ltc.core.errors import Diagnostic, ErrorCode
 from qt_ltc.core.jcs_hash import JsonValue, compute_witness_hash, sha256_jcs
 from qt_ltc.core.mlir_printer import compute_verified_ir_hash
 from qt_ltc.core.model import MlirModule
-from qt_ltc.qir.model import QirModuleBundle
-from qt_ltc.qir.projector import projection_to_dict
 from qt_ltc.verifier.checks_static import (
     compute_r_cyc_resid_rate,
     extract_merge_scalars,
 )
+
+if TYPE_CHECKING:
+    from qt_ltc.qir.model import QirModuleBundle
 
 _V10C_FLOAT_TOL = 1e-15
 
@@ -173,6 +175,8 @@ def check_witness_invariants(
     computed_qir_hash: str | None = None
 
     if qir_bundle is not None:
+        from qt_ltc.qir.projector import projection_to_dict
+
         computed_qir_hash = sha256_jcs(projection_to_dict(qir_bundle.projection))
 
     # --- V10a: Witness self-binding ---

@@ -86,10 +86,10 @@ Shot success follows hazard model $P_{\text{succ}} = e^{-\varepsilon}$ bounded b
 - **Two Independent Wait Reservoirs:**
   1. **Comm-buffer TTL (`T_expire_cyc`, per buffered pair, static once $F_0$ is heralded):** Under depolarizing decay $F(t) = \frac{1}{4} + (F_0 - \frac{1}{4}) e^{-t/\tau_{\text{coh}}}$,
      $$T_{\text{expire\_cyc}}(s) = \left\lfloor \frac{\tau_{\text{coh\_us}} \cdot 1000}{\tau_{\text{SE\_ns}}} \ln\!\left(\frac{F_0(s) - 0.25}{F_{\text{discard}} - 0.25}\right) \right\rfloor$$
-     Aging transitions strictly one-directionally: `HERALDED_DIRECT` ($F \ge F_{\text{cross}}$) -> `HERALDED_DISTILL` ($F_{\text{discard}} \le F < F_{\text{cross}}$) -> `EVICTED` ($F < F_{\text{discard}}$).
+     Aging transitions strictly one-directionally: `HERALDED_DIRECT` ($F \ge F_{\text{cross}}$) -> `HERALDED_DISTILL` ($F_{\text{discard}} < F < F_{\text{cross}}$) -> `EVICTED` ($F \le F_{\text{discard}}$ or $F > 1.0$).
   2. **Compute-side Stall Headroom (`N_idle_max_cyc`, dynamic per entangled component $C$ at DAG node $v$):**
      $$N_{\text{idle,max\_cyc}}(v) = \left\lfloor \frac{\varepsilon_{\text{remaining}} - \varepsilon_{\text{suffix}}[v]}{\sum_{q \in C} p_{\text{cyc}}(\delta_q)} \right\rfloor$$
-     where $\varepsilon_{\text{suffix}}[v]$ is the mandatory remaining-circuit hazard reserve.
+     where $\varepsilon_{\text{suffix}}[v]$ is the mandatory remaining-circuit hazard reserve and `_handle_wait_timeout` aborts Tier-4 `HEADROOM_EXHAUSTED` whenever `N_idle_max_cyc(v) <= 0`.
 
 ---
 
@@ -117,6 +117,10 @@ Shot success follows hazard model $P_{\text{succ}} = e^{-\varepsilon}$ bounded b
 | `PROFILE_MISMATCH(slower)` | Live `D_buf` exceeds admitted or latency regresses | Reject admission / Tier 4 abort (recompilation required) | `ABORTED` |
 | `PROFILE_MISMATCH(faster)` | Live `profile_hash` strictly faster (`new_D_buf < D_buf`) | Monotonic window retirement: `D_buf_effective = max(new_D_buf, oldest_open_window().issued_depth)` (no stall, no mid-flight truncation) | `RUNNING` |
 
+**Deterministic runtime scheduler and state dispatch (v1.0 supervisor):** The discrete-event simulator orders all pending actions by the total key `(cycle, priority, seq)` where `priority` is a fixed integer: `0` = verdicts, reroute/reset completions; `1` = defects and profile-mismatch events; `2` = calibration epoch requests and commits; `3` = herald/buffer ticks, merge commits and merge ticks; `4` = wait timeouts. `seq` is a monotonically increasing insertion sequence number, so ties are broken deterministically without iterating unordered sets. While a component is `FENCED`, it continues to process on-time/late verdicts, slower profile mismatches, envelope-overflowing defects (immediate Tier-4 abort) and fence-deadline wait timeouts; component-local in-envelope defects, overlapping epoch requests, and new operation or seam-commit issuances (`CommitSeamEvent`) are queued FIFO and drained after the fence commits. When another component already holds the active hardware epoch fence (`fence.state == "DRAINING"`), incoming multi-component `EPOCH_REQUEST`s queue (`EPOCH_REQUEST_QUEUED`) and serialize sequentially once the active epoch commits. `REROUTING` and `RESETTING` queue all incoming events (including planned operation starts and `CommitSeamEvent`) FIFO and drain on completion; `ABORTED` is terminal. Buffer herald/tick events execute asynchronously and never synchronously inside a compute patch `step()`.
+
+**Runtime verification preconditions and CFG execution policy:** Before dispatching cycle `0`, `simulate(mlir_text, witness_json=..., *, qir_text=None, require_witness=False, ...)` runs `verify_artifacts(mlir_text, witness_text=..., qir_text=...)`. Passing `witness_json=None` runs static `V1`–`V9` verification only (`V10a`–`V10c` cryptographic bindings are skipped unless `witness_json` is supplied, while `require_witness=True` fails closed on missing witness). Passing `qir_text` requires `witness_json` (otherwise failing closed with `V10B_SCOPE_MISMATCH`) so `V10b` QIR projection hash parity runs and passes before `audit.input.qir_verified` is set to `true`. During runtime escalation, `Incident.debit` records the actual budget deducted (`min(hazard, max(0.0, eps_remaining))` on `VERDICT_ONTIME` aborts). CFG branches (`cf.cond_br`/`cf.switch`) resolve under `worst_case` (iterative post-order $O(V+E)$ DAG DP or bounded-horizon cyclic unrolling selecting the maximum-hazard path with deterministic tie-breaking) or `seeded` (`PYTHONHASHSEED`-independent LCG branch selection bounded by `max_cycles`). Multi-function modules execute all functions in module order unless `SimConfig.entry_func` selects one target function.
+
 ### 4.3 Four-Tier Causally Gated Violation Escalation
 
 ```text
@@ -136,29 +140,36 @@ escalate(event, slot, component):
 Calibration AWG writes **MUST** drain in physical QEC cycles (`<= D_buf_cyc`) and commit on a logical-round boundary:
 
 ```text
-on EPOCH_REQUEST:
+on EPOCH_REQUEST(request_cyc):
   epoch.state = DRAINING
   halt_new_reconciliation_windows()
-  deadline_ns = now_ns() + D_buf_cyc * tau_se_ns
-  while windows_in_flight() and now_ns() < deadline_ns:
+  deadline_cyc = request_cyc + D_buf_cyc
+  while windows_in_flight() and now_cyc() < deadline_cyc:
       wait()
-  t_commit_ns = round_up_to_logical_boundary(now_ns(), admitted_d, tau_se_ns)
+  commit_cyc = round_up_to_logical_boundary(now_cyc(), admitted_d)
   for win in windows_still_open():
       debit_tier2(d_eps_drop(win.delta, win.w))
-  commit_awg_update_at(t_commit_ns)
+  assert_awg_commit_aligned(commit_cyc, admitted_d)
+  commit_awg_update_at(commit_cyc)
   epoch_id += 1
   epoch.state = OPEN
 ```
 
+A draining epoch accepts no new reconciliation windows. If all windows retire before the deadline, the commit is scheduled at the next logical-round boundary `round_up_to_logical_boundary(now_cyc, admitted_d)`; any window still open at `deadline_cyc = request_cyc + D_buf_cyc` is force-retired with its Tier-2 `d_eps_drop` debit. While `try_complete_epoch()` computes the aligned `EpochCompletion` at drain completion and blocks new `request_epoch()` calls prior to `commit_cyc`, physical AWG commit execution (`commit_scheduled_epoch` and `SimulationResult.epochs_committed`) occurs strictly when `commit_cyc` executes; external or spoofed `EpochCommitEvent`s are rejected as `SIM_EPOCH_UNAUTHORIZED_COMMIT` (if aligned) or `SIM_EPOCH_FENCE_UNALIGNED` (if unaligned). `t_commit_cyc` **MUST** be an exact multiple of `admitted_d` (an unaligned commit fails closed with `SIM_EPOCH_FENCE_UNALIGNED`). On a faster `PROFILE_MISMATCH(faster)`, `D_buf_cyclic` retirement is strictly monotonic: `D_buf_effective = max(new_D_buf, oldest_open_window().issued_depth)` and no in-flight window is truncated; a slower profile or regression aborts Tier 4.
+
 ### 4.5 Asynchronous Buffer Manager and Rendezvous Commit Guard
 
 - **Single-debit accounting:** Because QEC cycles continue during idle waits, `VERDICT_ONTIME` already debits memory hazard each cycle. `step()` **MUST NOT** debit memory hazard a second time; it checks `eps_remaining - eps_suffix[v] > 0`.
-- **Background distillation:** Distillation runs asynchronously inside `buffer_tick()` whenever `ready_count() < watermark_pairs` or buffered pairs enter `HERALDED_DISTILL`—never synchronously inside the compute patch's `step()`.
+- **Background distillation:** Distillation runs asynchronously inside `buffer_tick()` only while `ready_count() < watermark_pairs`—never synchronously inside the compute patch's `step()`. Pairs entering `HERALDED_DISTILL` wait for the next asynchronous tick; they do not trigger distillation inline.
 - **Full-batch starvation-free commit guard:** For `mode = "full_batch"`, a distance-$d_s$ remote seam merge runs `seam_d` physical QEC cycles consuming `2*seam_d - 1` pairs per cycle, requiring batch size $B(d_s) = d_s(2d_s - 1)$. `step()` commits only when:
   1. `len(ready_direct) >= B(seam_d)`, AND
   2. Every pair in the selected batch survives the full merge duration:
      $$\min_{s \in \text{batch}} \big(T_{\text{expire\_cyc}}(s) - \text{age\_cyc}(s)\big) \ge \text{seam\_d}$$
   Selection order (`oldest_direct` vs. `freshest_direct`) is governed by `#ltc.rendezvous_policy.select`.
+- **Heralded-pair discard and informational effect:** A heralded pair with non-finite fidelity, `F_0 <= 0.25`, `F_0 > 1.0`, or `F_0 <= F_discard` is dropped immediately at herald time and recorded as the informational effect `SIM_PAIR_BELOW_DISCARD` (incrementing `summary.pairs_dropped_below_discard`); it is **not** a guard violation and never raises. `T_expire_cyc` is the exact formula $\lfloor(\tau_{\text{coh\_us}}\cdot 1000/\tau_{\text{SE\_ns}})\ln((F_0-0.25)/(F_{\text{discard}}-0.25))\rfloor$ and $t_{\text{cross\_cyc}}=\lfloor(\tau_{\text{coh\_us}}\cdot 1000/\tau_{\text{SE\_ns}})\ln((F_0-0.25)/(F_{\text{cross}}-0.25))\rfloor$ (`0` when already below `F_cross`). Aging is strictly one-directional and irreversible; a pair past `T_expire_cyc` is `EVICTED` and never returns to a live state.
+- **Expedient v1.0 distillation model:** Background distillation is gated by `ready_count() < watermark_pairs` and runs only inside asynchronous `buffer_tick()`. For simulation purposes v1.0 uses the fixed expedient `distillation_ratio = 5` (`SimConfig.distillation_ratio`, five `HERALDED_DISTILL` input pairs per one `HERALDED_DIRECT` output at fidelity $F' = 1 - (1 - F_0)/4$; e.g., `0.940 -> 0.985`). This deterministic ratio is an engineering expedient, not a hardware calibration claim, and is configurable only on `SimConfig` (default `5`).
+- **Unsupported seam mode:** `mode = "refill"` is typed at V7 but unsupported by the v1.0 runtime supervisor simulator; invoking the buffer/commit path with refill mode fails closed with `SIM_UNSUPPORTED_SEAM_MODE`.
+- **Starvation guard:** A committed full-batch merge whose selected pair expires before `commit_cyc + seam_d` triggers the `SIM_SEAM_STARVATION` assertion guard in `check_active_merges()`.
 
 ---
 
