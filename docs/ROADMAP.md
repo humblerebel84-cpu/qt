@@ -91,20 +91,22 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 ---
 
 ## Milestone 5 — Discrete-Event Supervisor Simulator & Real Noise Replay
-**Goal:** Validate runtime enforcement semantics against Stim trajectories and real superconducting syndrome datasets (`src/qt_ltc/sim/`).
+**Goal:** Validate runtime enforcement semantics against Stim trajectories (`M5a`, complete) and real superconducting syndrome datasets (`M5b`, planned) (`src/qt_ltc/sim/`).
 
 **Deliverables:**
-- Discrete-event simulator implementing:
+- **M5a — Discrete-event supervisor core (complete and verified):**
   - 4-tier causally gated escalation (`ISOLATED -> MERGE_COMMITTED -> ENTANGLED`).
-  - Two-reservoir stall accounting (comm-buffer TTL `T_expire` with depolarizing `direct -> distill -> discard` aging vs. suffix-reserved compute headroom `eps_remaining - eps_suffix[v]`).
+  - Two-reservoir stall accounting (comm-buffer TTL `T_expire` with depolarizing `direct -> distill -> discard` aging vs. suffix-reserved compute headroom `N_idle_max_cyc = floor((eps_remaining - eps_suffix[v]) / rate)`).
   - Full seam-batch commit guard (`min(T_expire(s) - age(s)) >= seam_d`, `B(d_s) = d_s * (2*d_s - 1)`) and asynchronous background distillation worker.
-  - Physical-cycle epoch write fence (`<= D_buf_cyc` cycles, AWG commit aligned to logical-round boundary) and monotonic `D_buf` tightening on faster profile hashes.
+  - Physical-cycle epoch write fence (`<= D_buf_cyc` cycles, AWG commit aligned to logical-round boundary, serialized across components) and monotonic `D_buf` tightening on faster profile hashes.
   - Cumulative defect map check (`delta_next in D`) with `REROUTING` state and `relocate_clean` vs. `deform_in_place` reset semantics.
-- Replay adapter ingesting public Google Quantum AI Willow/Sycamore Zenodo syndrome logs alongside parameterized heavy-tail latency curves `S(t | delta, w)`.
+  - `schemas/sim_audit_log.schema.json` validator exported via `qt_ltc.verifier.validate_sim_audit_log_schema`.
+- **M5b — Zenodo replay adapter & `qt-ltc sim` CLI (planned):**
+  - Replay adapter (`zenodo_replay.py`) ingesting public Google Quantum AI Willow/Sycamore Zenodo syndrome logs alongside parameterized heavy-tail latency curves `S(t | delta, w)`, plus `qt-ltc sim` CLI subcommand.
 
 **Exit Criteria:**
-- Property tests verify across 10,000+ simulated events: zero Tier-1 discards after `MERGE_COMMITTED`, zero double-debited idle ticks, zero AWG commits mid-window, zero premature window truncations during `D_buf` shrink, and zero mid-merge starvation when full-batch guard holds.
-- Replay harness completes cleanly over a sample slice of public Zenodo syndrome data and outputs a structured Tier-1/2/3/4 incident and budget audit log.
+- [x] (**M5a**) Property tests verify across 10,000+ simulated events: zero Tier-1 discards after `MERGE_COMMITTED`, zero double-debited idle ticks, zero AWG commits mid-window, zero premature window truncations during `D_buf` shrink, and zero mid-merge starvation when full-batch guard holds.
+- [ ] (**M5b**) Replay harness completes cleanly over a sample slice of public Zenodo syndrome data and outputs a structured Tier-1/2/3/4 incident and budget audit log via `qt-ltc sim`.
 
 ---
 

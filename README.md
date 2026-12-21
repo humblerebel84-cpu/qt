@@ -4,7 +4,7 @@ A machine-checkable Logical Timing Contract (`ltc` v1.0) verifier, canonicalizer
 
 ## Status
 
-**Milestones M0–M4 — complete and verified.** Lint, formatting, strict typing, unit/conformance tests, and determinism/V10 checks are enforced in CI on Linux and Windows.
+**Milestones M0–M5a — complete and verified.** Lint, formatting, strict typing, unit/conformance/property tests, and determinism/V10 checks are enforced in CI on Linux and Windows.
 
 Implemented today:
 - `ltc v1.0` MLIR verification (`V1`–`V10c` invariants) and default-deny `qir_ltc_projection_jcs_v1` QIR projection
@@ -13,9 +13,10 @@ Implemented today:
 - Stim SI1000 defect-envelope template LUT synthesis (`qt-ltc synth-lut`)
 - Three-pass admission pipeline (`ltc-envelope-synth`, `ltc-qsink-schedule`, `ltc-hazard-verify`), non-monotonic `(d, pool)` sweep over `min_eps_wc` / `min_t_prog` / `min_t_prog_x_eps_wc`, and fail-closed stall-model evaluation (`prefill`, `timeout`, certified `correlated_queue_plugin`)
 - End-to-end `qt-ltc admit` CLI that assembles and stamps `.mlir`, `.ll`/`.bc`, and schema-validated `.witness.json` bundles and self-verifies them under `qt-ltc verify`
+- Milestone 5a discrete-event runtime supervisor simulator core (`src/qt_ltc/sim/`: 4-tier escalation, physical-cycle epoch write fence, monotonic `D_buf` shrink, async `direct -> distill -> discard` pool, schema-validated `sim_audit_log.schema.json` output)
 
 Not yet implemented:
-- Runtime supervisor simulator (`src/qt_ltc/sim/`, Milestone 5)
+- Milestone 5b Zenodo syndrome replay adapter (`src/qt_ltc/sim/zenodo_replay.py`) and `qt-ltc sim` CLI subcommand
 - Standalone `qir-canonical` tool
 
 ## Install (from source)

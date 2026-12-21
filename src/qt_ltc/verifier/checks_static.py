@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 from qt_ltc.core.constants import (
     ALLOWED_CFG_TERMINATORS,
@@ -31,7 +32,9 @@ from qt_ltc.core.model import (
     TemplateEntry,
 )
 from qt_ltc.core.ssa_checks import validate_function_ssa_and_dominance
-from qt_ltc.qir.model import QirModuleBundle
+
+if TYPE_CHECKING:
+    from qt_ltc.qir.model import QirModuleBundle
 
 _VALID_FAULT_CLASSES = frozenset({"ancilla", "coupler", "data"})
 _STRUCTURAL_SUPPRESSION_CODES = frozenset(

@@ -39,13 +39,16 @@ src/qt_ltc/
 │   ├── stall_models.py    # prefill, timeout, and correlated_queue_plugin registry
 │   ├── gate.py            # Non-monotonic (d, pool) sweep over host-side profile_catalog[d]
 │   └── witness.py         # Acyclic 5-step dual-hash witness assembly and stamping
-├── sim/                   # Milestone 5: discrete-event runtime supervisor & Zenodo replay
-│   ├── fsm.py             # 4-tier causal escalation, REROUTING, monotonic D_buf shrink
-│   ├── fence.py           # Physical-cycle epoch write fence aligned to logical boundaries
-│   ├── buffer.py          # Async direct->distill->discard pool + full-batch commit guard
-│   └── zenodo_replay.py   # Public Willow/Sycamore syndrome log replay adapter
+├── sim/                   # Milestone 5a (implemented) & 5b (planned): discrete-event runtime supervisor & Zenodo replay
+│   ├── types.py           # [M5a] Frozen slots dataclasses, event payload union, SimConfig
+│   ├── scheduler.py       # [M5a] Deterministic heapq scheduler ordered by (cycle, priority, seq)
+│   ├── fsm.py             # [M5a] Pure-functional transition(state, event, context): 4-tier causal escalation, REROUTING, monotonic D_buf shrink
+│   ├── fence.py           # [M5a] Physical-cycle epoch write fence aligned to logical boundaries
+│   ├── buffer.py          # [M5a] Async direct->distill->discard pool + full-batch commit guard
+│   ├── simulator.py       # [M5a] simulate() driver: verify, CFG walk, event loop, schema-validated audit-log emission
+│   └── zenodo_replay.py   # [M5b, planned] Public Willow/Sycamore syndrome log replay adapter
 └── cli/                   # User-facing CLI (qt-ltc)
-    └── main.py            # Subcommands: verify, synth-lut, admit, sim
+    └── main.py            # Subcommands: verify, synth-lut, admit (implemented); sim (planned M5b)
 ```
 
 ### Mandatory Import Matrix
@@ -59,7 +62,7 @@ Enforced in CI via unit tests inspecting `sys.modules` and static AST imports:
 | `qir/` | `core/` | `llvmlite` (isolated to `emitter.py`, `bitcode_bridge.py`) | `stim`, `pymatching`, `admission/`, `sim/` |
 | `physics/` | `core/` | `stim`, `pymatching`, `numpy`, `scipy` | `llvmlite`, `qir/`, `verifier/` |
 | `admission/` | `core/`, `verifier/`, `qir/`, `physics/` | `scipy`, `numpy` | `sim/` |
-| `sim/` | `core/`, `verifier/` | `numpy`, `scipy` | `llvmlite`, `qir/` |
+| `sim/` | `core/`, `verifier/` | None (standard library only) | `stim`, `pymatching`, `llvmlite`, `qir/`, `physics/`, `admission/`, `numpy`, `scipy` |
 | `cli/` | All subpackages | Standard library (`argparse`, `pathlib`) | None |
 
 **Rust Migration Boundary (ADR-002):** `core/` and `verifier/` depend solely on Python's standard library, `jcs`, and `jsonschema`, exchanging UTF-8 `.mlir`, `.ll`, and `.json` files. Replacing the CLI verification core with a Rust binary requires zero changes to `physics/`, `schemas/`, or `tests/fixtures/`.
@@ -439,4 +442,14 @@ Every test assertion and CLI rejection **MUST** match the exact codes below. Cod
 | `ADMIT_NO_FEASIBLE_CANDIDATE` | `admission/gate` | All `(d, pool)` candidates rejected across catalog, envelope, qsink, hazard, or stall stages |
 | `SIM_TIER1_AFTER_COMMIT` | `sim/fsm` | Assertion guard: Tier-1 discard attempted on slot in `MERGE_COMMITTED` or `ENTANGLED` |
 | `SIM_EPOCH_FENCE_UNALIGNED` | `sim/fence` | Assertion guard: AWG write committed outside a logical-round boundary |
+| `SIM_EPOCH_UNAUTHORIZED_COMMIT` | `sim/simulator` | Assertion guard: aligned external/spoofed `EpochCommitEvent` attempted to bypass active `EpochFence` |
 | `SIM_SEAM_STARVATION` | `sim/buffer` | Assertion guard: committed seam batch expired mid-merge |
+| `SIM_UNSUPPORTED_SEAM_MODE` | `sim/buffer`, `sim/simulator` | Typed `mode = "refill"` seam batch or refill commit policy invoked on the v1.0 runtime simulator (fails closed as unsupported) |
+| `SIM_PAIR_BELOW_DISCARD` | `sim/buffer`, `sim/simulator` | Informational effect only (not a guard violation): a heralded pair with non-finite fidelity, `F_0 <= 0.25`, `F_0 > 1.0`, or `F_0 <= F_discard` is dropped at herald time and counted in `summary.pairs_dropped_below_discard` |
+
+### 4.5 Supervisor Scheduler, Branch Policy, and Expedient Distillation
+
+- **Scheduler ordering:** `sim/scheduler.py` uses a binary heap keyed by `(cycle, priority, seq)`; priorities are `0` (verdicts, reroute/reset complete), `1` (defects, profile mismatch), `2` (epoch request/commit), `3` (herald/buffer tick, merge commit/tick), `4` (wait timeout). `pop_batch_at_cycle(cycle)` drains the full deterministic batch for one cycle.
+- **CFG branch policy:** `SimConfig.branch_policy` is `"worst_case"` (default; maximize accumulated hazard over reachable paths with deterministic tie-breaks) or `"seeded"` (deterministic seeded branch selection independent of `PYTHONHASHSEED`).
+- **Expedient distillation:** `SimConfig.distillation_ratio` defaults to `5` (EXPEDIENT v1.0 model: five `HERALDED_DISTILL` pairs produce one `HERALDED_DIRECT` pair at `F' = 1 - (1 - F_0)/4`), gated by `ready_count() < watermark_pairs` inside asynchronous `buffer_tick()` only.
+- **Norms for guard assertions:** `SIM_TIER1_AFTER_COMMIT`, `SIM_EPOCH_FENCE_UNALIGNED`, `SIM_EPOCH_UNAUTHORIZED_COMMIT`, and `SIM_SEAM_STARVATION` are assertion guards surfaced in `audit.guard_violations`; `SIM_PAIR_BELOW_DISCARD` is informational only and **MUST NOT** populate `guard_violations`.

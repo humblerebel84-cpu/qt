@@ -1,0 +1,419 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qt-ltc.local/schemas/v1.0/sim_audit_log.schema.json",
+  "title": "LTC v1.0 Discrete-Event Supervisor Audit Log",
+  "description": "Structured incident, guard-violation, and budget audit log emitted by the Milestone 5a discrete-event supervisor simulator (qt_ltc.sim).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "sim_version",
+    "verdict",
+    "input",
+    "total_cycles",
+    "eps_remaining_final",
+    "summary",
+    "incidents",
+    "guard_violations",
+    "final_component_states"
+  ],
+  "properties": {
+    "sim_version": {
+      "const": "1.0"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "FAIL",
+        "ABORTED"
+      ]
+    },
+    "input": {
+      "$ref": "#/$defs/input"
+    },
+    "total_cycles": {
+      "$ref": "#/$defs/safeNonNegInt"
+    },
+    "eps_remaining_final": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "summary": {
+      "$ref": "#/$defs/summary"
+    },
+    "incidents": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/incident"
+      }
+    },
+    "guard_violations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/guardViolation"
+      }
+    },
+    "final_component_states": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/componentState"
+      }
+    },
+    "effects": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/effectRecord"
+      }
+    },
+    "live_buffer_slots": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/bufferSlotRecord"
+      }
+    }
+  },
+  "$defs": {
+    "safeNonNegInt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "safePosInt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "nonNegFiniteNumber": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "componentStateName": {
+      "type": "string",
+      "enum": [
+        "RUNNING",
+        "DEGRADED",
+        "FENCED",
+        "REROUTING",
+        "RESETTING",
+        "ABORTED"
+      ]
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_hash",
+        "witness_hash",
+        "admitted_d",
+        "admitted_pool",
+        "D_buf_cyc",
+        "T_prog_cyc",
+        "eps_max",
+        "eps_wc",
+        "eps_slack",
+        "seam_d",
+        "seam_mode",
+        "branch_policy",
+        "seed",
+        "distillation_ratio"
+      ],
+      "properties": {
+        "profile_hash": {
+          "type": "string",
+          "minLength": 1
+        },
+        "witness_hash": {
+          "type": "string",
+          "minLength": 1
+        },
+        "admitted_d": {
+          "$ref": "#/$defs/safePosInt"
+        },
+        "admitted_pool": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "D_buf_cyc": {
+          "$ref": "#/$defs/safePosInt"
+        },
+        "T_prog_cyc": {
+          "$ref": "#/$defs/safePosInt"
+        },
+        "eps_max": {
+          "type": "number",
+          "exclusiveMinimum": 0.0
+        },
+        "eps_wc": {
+          "$ref": "#/$defs/nonNegFiniteNumber"
+        },
+        "eps_slack": {
+          "$ref": "#/$defs/nonNegFiniteNumber"
+        },
+        "seam_d": {
+          "$ref": "#/$defs/safePosInt"
+        },
+        "seam_mode": {
+          "type": "string",
+          "enum": [
+            "full_batch"
+          ]
+        },
+        "branch_policy": {
+          "type": "string",
+          "enum": [
+            "worst_case",
+            "seeded"
+          ]
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "distillation_ratio": {
+          "$ref": "#/$defs/safePosInt"
+        },
+        "witness_verified": {
+          "type": "boolean"
+        },
+        "qir_verified": {
+          "type": "boolean"
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accumulated_hazards",
+        "tier1_incidents",
+        "tier2_incidents",
+        "tier3_incidents",
+        "tier4_incidents",
+        "pairs_heralded",
+        "pairs_distilled",
+        "pairs_consumed",
+        "pairs_evicted",
+        "pairs_dropped_below_discard",
+        "merges_committed",
+        "epochs_committed",
+        "active_merges_at_end"
+      ],
+      "properties": {
+        "accumulated_hazards": {
+          "$ref": "#/$defs/nonNegFiniteNumber"
+        },
+        "tier1_incidents": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "tier2_incidents": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "tier3_incidents": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "tier4_incidents": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "pairs_heralded": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "pairs_distilled": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "pairs_consumed": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "pairs_evicted": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "pairs_dropped_below_discard": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "merges_committed": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "epochs_committed": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "active_merges_at_end": {
+          "$ref": "#/$defs/safeNonNegInt"
+        }
+      }
+    },
+    "incident": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cycle",
+        "tier",
+        "kind",
+        "component_id",
+        "detail",
+        "debit"
+      ],
+      "properties": {
+        "cycle": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "tier": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "component_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "detail": {
+          "type": "string"
+        },
+        "debit": {
+          "$ref": "#/$defs/nonNegFiniteNumber"
+        }
+      }
+    },
+    "guardViolation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cycle",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "cycle": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "componentState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "component_id",
+        "state",
+        "eps_remaining",
+        "delta",
+        "active_template_id",
+        "d_eff",
+        "p_cyc",
+        "w_cut",
+        "t_dec_ns",
+        "n_idle_cyc"
+      ],
+      "properties": {
+        "component_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "state": {
+          "$ref": "#/$defs/componentStateName"
+        },
+        "eps_remaining": {
+          "$ref": "#/$defs/nonNegFiniteNumber"
+        },
+        "delta": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "active_template_id": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "d_eff": {
+          "$ref": "#/$defs/safePosInt"
+        },
+        "p_cyc": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0
+        },
+        "w_cut": {
+          "$ref": "#/$defs/safePosInt"
+        },
+        "t_dec_ns": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "n_idle_cyc": {
+          "$ref": "#/$defs/safeNonNegInt"
+        }
+      }
+    },
+    "effectRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cycle",
+        "component_id",
+        "effect"
+      ],
+      "properties": {
+        "cycle": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "component_id": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "effect": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "bufferSlotRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "slot_id",
+        "f0",
+        "arrival_cycle",
+        "t_expire_cyc",
+        "t_cross_cyc",
+        "state"
+      ],
+      "properties": {
+        "slot_id": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "f0": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "arrival_cycle": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "t_expire_cyc": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "t_cross_cyc": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "HERALDED_DIRECT",
+            "HERALDED_DISTILL",
+            "CONSUMED",
+            "EVICTED"
+          ]
+        }
+      }
+    }
+  }
+}
