@@ -1,0 +1,7 @@
+{
+  "dataset_name": "willow_d5_r9_synthetic_sample",
+  "provenance": "synthetic_zenodo_schema_sample",
+  "code_distance": 5,
+  "num_rounds": 9,
+  "num_detectors": 216
+}

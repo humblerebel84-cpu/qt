@@ -204,3 +204,70 @@ jobs:
               verify_payload = json.loads(verify_admitted.stdout)
               assert verify_payload["verdict"] == "PASS"
               assert verify_payload["diagnostics"] == []
+
+              sim_single_out = tmp_path / "sim_single.json"
+              sim_single = subprocess.run(
+                  [
+                      str(cli_exe),
+                      "sim",
+                      "--ir",
+                      str(admitted_mlir),
+                      "--witness",
+                      str(admitted_witness),
+                      "--out",
+                      str(sim_single_out),
+                      "--json",
+                  ],
+                  cwd=tmp_path,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              assert sim_single.returncode == 0, (
+                  f"qt-ltc sim single-shot failed (exit {sim_single.returncode}):\n"
+                  f"stdout:\n{sim_single.stdout}\nstderr:\n{sim_single.stderr}"
+              )
+              assert sim_single_out.is_file()
+              sim_single_payload = json.loads(sim_single_out.read_text(encoding="utf-8"))
+              assert sim_single_payload["verdict"] in ("PASS", "ABORTED")
+              assert sim_single_payload["guard_violations"] == []
+
+              sim_replay_out = tmp_path / "sim_replay.json"
+              sim_replay = subprocess.run(
+                  [
+                      str(cli_exe),
+                      "sim",
+                      "--ir",
+                      str(admitted_mlir),
+                      "--witness",
+                      str(admitted_witness),
+                      "--replay",
+                      str(repo_root / "tests/fixtures/sim/willow_schema_sample.b8"),
+                      "--replay-meta",
+                      str(repo_root / "tests/fixtures/sim/willow_schema_sample.meta.json"),
+                      "--latency-model",
+                      str(repo_root / "tests/fixtures/sim/latency_model_sample.json"),
+                      "--shots",
+                      "4",
+                      "--seed",
+                      "7",
+                      "--out",
+                      str(sim_replay_out),
+                      "--json",
+                  ],
+                  cwd=tmp_path,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              assert sim_replay.returncode == 0, (
+                  f"qt-ltc sim replay failed (exit {sim_replay.returncode}):\n"
+                  f"stdout:\n{sim_replay.stdout}\nstderr:\n{sim_replay.stderr}"
+              )
+              assert sim_replay_out.is_file()
+              sim_replay_payload = json.loads(sim_replay_out.read_text(encoding="utf-8"))
+              assert sim_replay_payload["shots_replayed"] == 4
+              assert sim_replay_payload["shots_invariant_violation"] == 0
+              assert len(sim_replay_payload["audit_logs"]) == 4

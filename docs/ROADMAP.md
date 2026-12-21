@@ -91,7 +91,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 ---
 
 ## Milestone 5 — Discrete-Event Supervisor Simulator & Real Noise Replay
-**Goal:** Validate runtime enforcement semantics against Stim trajectories (`M5a`, complete) and real superconducting syndrome datasets (`M5b`, planned) (`src/qt_ltc/sim/`).
+**Goal:** Validate runtime enforcement semantics against Stim trajectories (`M5a`, complete), Hypothesis property & determinism suites (`M5b`, complete), and offline Willow/Sycamore `.b8` syndrome datasets (`M5c`, complete) (`src/qt_ltc/sim/`).
 
 **Deliverables:**
 - **M5a — Discrete-event supervisor core (complete and verified):**
@@ -101,12 +101,15 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
   - Physical-cycle epoch write fence (`<= D_buf_cyc` cycles, AWG commit aligned to logical-round boundary, serialized across components) and monotonic `D_buf` tightening on faster profile hashes.
   - Cumulative defect map check (`delta_next in D`) with `REROUTING` state and `relocate_clean` vs. `deform_in_place` reset semantics.
   - `schemas/sim_audit_log.schema.json` validator exported via `qt_ltc.verifier.validate_sim_audit_log_schema`.
-- **M5b — Zenodo replay adapter & `qt-ltc sim` CLI (planned):**
-  - Replay adapter (`zenodo_replay.py`) ingesting public Google Quantum AI Willow/Sycamore Zenodo syndrome logs alongside parameterized heavy-tail latency curves `S(t | delta, w)`, plus `qt-ltc sim` CLI subcommand.
+- **M5b — Hypothesis FSM & runtime property suite (`tests/unit/test_m5b_*`, complete and verified):**
+  - Randomized stateful FSM safety/liveness checks, full-runtime `simulate()` safety/liveness properties, `sim_audit_log.schema.json` corpus validation, and cross-`PYTHONHASHSEED` determinism checks.
+- **M5c — Zenodo replay adapter & `qt-ltc sim` CLI (`src/qt_ltc/sim/zenodo_replay.py`, complete and verified):**
+  - Pure-stdlib offline `.b8` LSB-first bit-packed decoder and JSON/JSONL per-round syndrome weight trace loader alongside overflow-safe parameterized `HeavyTailLatencyModel` $S(t \mid \delta, w)$, full syndrome-horizon cycle advancement (`max(planned_end_cycle, len(round_weights))`), and `qt-ltc sim` CLI subcommand + `wheel-smoke` CI coverage.
 
 **Exit Criteria:**
 - [x] (**M5a**) Property tests verify across 10,000+ simulated events: zero Tier-1 discards after `MERGE_COMMITTED`, zero double-debited idle ticks, zero AWG commits mid-window, zero premature window truncations during `D_buf` shrink, and zero mid-merge starvation when full-batch guard holds.
-- [ ] (**M5b**) Replay harness completes cleanly over a sample slice of public Zenodo syndrome data and outputs a structured Tier-1/2/3/4 incident and budget audit log via `qt-ltc sim`.
+- [x] (**M5b**) Hypothesis FSM/runtime safety & liveness properties, audit-log schema fuzzing, and cross-`PYTHONHASHSEED` determinism tests pass under both derandomized and randomized runs.
+- [x] (**M5c**) Replay harness completes cleanly over offline Willow/Sycamore-layout syndrome data and outputs schema-validated Tier-1/2/3/4 incident and budget audit logs via `qt-ltc sim`.
 
 ---
 

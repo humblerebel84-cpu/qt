@@ -228,6 +228,97 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="Emit structured JSON admission output",
     )
+
+    sim_cmd = sub.add_parser(
+        "sim",
+        help="Run the discrete-event runtime supervisor simulator or offline Zenodo replay.",
+    )
+    sim_cmd.add_argument(
+        "--ir",
+        required=True,
+        type=Path,
+        help="Path to admitted ltc v1.0 .mlir file",
+    )
+    sim_cmd.add_argument(
+        "--witness",
+        required=True,
+        type=Path,
+        help="Path to matching .witness.json bundle",
+    )
+    sim_cmd.add_argument(
+        "--replay",
+        required=False,
+        type=Path,
+        default=None,
+        help="Optional syndrome replay file (.b8 with --replay-meta, or .json/.jsonl)",
+    )
+    sim_cmd.add_argument(
+        "--replay-meta",
+        required=False,
+        type=Path,
+        default=None,
+        dest="replay_meta",
+        help="Sidecar metadata JSON required for binary .b8 replay files",
+    )
+    sim_cmd.add_argument(
+        "--latency-model",
+        required=False,
+        type=Path,
+        default=None,
+        dest="latency_model",
+        help="Optional HeavyTailLatencyModel JSON configuration",
+    )
+    sim_cmd.add_argument(
+        "--shots",
+        required=False,
+        type=int,
+        default=1,
+        help="Number of shots to replay when --replay is supplied (default: 1)",
+    )
+    sim_cmd.add_argument(
+        "--shot-offset",
+        required=False,
+        type=int,
+        default=0,
+        dest="shot_offset",
+        help="Zero-based starting shot index for --replay (default: 0)",
+    )
+    sim_cmd.add_argument(
+        "--branch-policy",
+        required=False,
+        choices=("worst_case", "seeded"),
+        default="worst_case",
+        dest="branch_policy",
+        help="CFG branch selection policy (default: worst_case)",
+    )
+    sim_cmd.add_argument(
+        "--seed",
+        required=False,
+        type=int,
+        default=0,
+        help="Deterministic seed for simulator and latency sampling (default: 0)",
+    )
+    sim_cmd.add_argument(
+        "--max-cycles",
+        required=False,
+        type=int,
+        default=None,
+        dest="max_cycles",
+        help="Optional maximum simulation horizon in cycles",
+    )
+    sim_cmd.add_argument(
+        "--out",
+        required=False,
+        type=Path,
+        default=None,
+        help="Optional output path for JSON audit log or replay summary",
+    )
+    sim_cmd.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON output to stdout",
+    )
     return parser
 
 
@@ -1258,6 +1349,280 @@ def _run_admit(args: argparse.Namespace) -> int:
         return _emit_admit_exception(exc, as_json=as_json)
 
 
+def _emit_sim_error(exc: LtcError, *, as_json: bool) -> int:
+    cli_config_codes = frozenset(
+        {
+            ErrorCode.CLI_IO_ERROR,
+            ErrorCode.SCHEMA_VALIDATION_FAILED,
+            ErrorCode.SIM_UNSUPPORTED_SEAM_MODE,
+        }
+    )
+    if any(d.code in cli_config_codes for d in exc.diagnostics):
+        return _emit_io_error(exc, as_json=as_json)
+    res = VerificationResult(passed=False, diagnostics=exc.diagnostics)
+    _emit_result(res, as_json=as_json)
+    return 1
+
+
+def _run_sim(args: argparse.Namespace) -> int:
+    from qt_ltc.sim.simulator import simulate
+    from qt_ltc.sim.types import SimConfig
+    from qt_ltc.sim.zenodo_replay import (
+        HeavyTailLatencyModel,
+        load_b8_shots,
+        load_json_weight_shots,
+        load_latency_model,
+        load_zenodo_meta,
+        replay_zenodo_slice,
+    )
+
+    ir_path: Path = args.ir
+    witness_path: Path = args.witness
+    replay_path: Path | None = args.replay
+    replay_meta_path: Path | None = args.replay_meta
+    latency_model_path: Path | None = args.latency_model
+    shots_count: int = args.shots
+    shot_offset: int = args.shot_offset
+    branch_policy = cast(Any, args.branch_policy)
+    seed: int = args.seed
+    max_cycles: int | None = args.max_cycles
+    out_path: Path | None = args.out
+    as_json: bool = args.as_json
+
+    try:
+        for label, path in (
+            ("--ir", ir_path),
+            ("--witness", witness_path),
+            ("--replay", replay_path),
+            ("--replay-meta", replay_meta_path),
+            ("--latency-model", latency_model_path),
+        ):
+            if path is not None and not path.is_file():
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    f"{label} file not found: {path}",
+                    location=str(path),
+                )
+        if shots_count < 1:
+            raise LtcError.create(
+                ErrorCode.CLI_IO_ERROR,
+                "CLI_IO",
+                f"--shots must be >= 1, got {shots_count}",
+            )
+        if shot_offset < 0:
+            raise LtcError.create(
+                ErrorCode.CLI_IO_ERROR,
+                "CLI_IO",
+                f"--shot-offset must be >= 0, got {shot_offset}",
+            )
+        if max_cycles is not None and max_cycles < 0:
+            raise LtcError.create(
+                ErrorCode.CLI_IO_ERROR,
+                "CLI_IO",
+                f"--max-cycles must be >= 0, got {max_cycles}",
+            )
+        if replay_path is None:
+            if replay_meta_path is not None:
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    "--replay-meta requires --replay",
+                )
+            if shots_count != 1 or shot_offset != 0:
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    "--shots and --shot-offset require --replay",
+                )
+
+        mlir_text = _read_text_safe(ir_path, "--ir")
+        witness_text = _read_text_safe(witness_path, "--witness")
+        try:
+            witness_obj = json.loads(witness_text)
+        except json.JSONDecodeError as exc:
+            raise LtcError.create(
+                ErrorCode.SCHEMA_VALIDATION_FAILED,
+                "CLI_SCHEMA",
+                f"Malformed witness JSON in {witness_path}: {exc}",
+                location=str(witness_path),
+            ) from exc
+        if not isinstance(witness_obj, dict):
+            raise LtcError.create(
+                ErrorCode.SCHEMA_VALIDATION_FAILED,
+                "CLI_SCHEMA",
+                "Witness JSON top-level value must be an object",
+                location=str(witness_path),
+            )
+
+        if latency_model_path is not None:
+            try:
+                latency_model = load_latency_model(latency_model_path)
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ValueError,
+                OverflowError,
+            ) as exc:
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    f"Invalid --latency-model configuration {latency_model_path}: {exc}",
+                    location=str(latency_model_path),
+                ) from exc
+        else:
+            latency_model = HeavyTailLatencyModel(
+                p_tail=0.0,
+                tail_dist="pareto",
+                tail_scale_ns=1.0,
+                tail_alpha=2.0,
+            )
+
+        sim_cfg = SimConfig(branch_policy=branch_policy, seed=seed)
+
+        if replay_path is None:
+            sim_result = simulate(
+                mlir_text,
+                witness_text,
+                config=sim_cfg,
+                max_cycles=max_cycles,
+            )
+            audit_payload = sim_result.to_audit_log()
+            out_text = json.dumps(audit_payload, indent=2, ensure_ascii=False) + "\n"
+            out_bytes = out_text.encode("utf-8")
+            if out_path is not None:
+                try:
+                    _atomic_write_bytes(out_path, out_bytes)
+                except OSError as exc:
+                    raise LtcError.create(
+                        ErrorCode.CLI_IO_ERROR,
+                        "CLI_IO",
+                        f"Failed to write simulation output {out_path}: {exc}",
+                        location=str(out_path),
+                    ) from exc
+            if as_json:
+                sys.stdout.write(out_text)
+            else:
+                sys.stdout.write(
+                    f"{sim_result.verdict} total_cycles={sim_result.total_cycles} "
+                    f"incidents={len(sim_result.incidents)} "
+                    f"guard_violations={len(sim_result.guard_violations)}\n"
+                )
+            return 0 if sim_result.verdict in ("PASS", "ABORTED") else 1
+
+        if replay_path.suffix.lower() == ".b8":
+            if replay_meta_path is None:
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    "--replay-meta is required when --replay specifies a .b8 file",
+                    location=str(replay_path),
+                )
+            try:
+                meta = load_zenodo_meta(replay_meta_path)
+                shots = load_b8_shots(
+                    replay_path,
+                    meta,
+                    shot_offset=shot_offset,
+                    max_shots=shots_count,
+                )
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ValueError,
+                OverflowError,
+            ) as exc:
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    f"Invalid .b8 replay input {replay_path}: {exc}",
+                    location=str(replay_path),
+                ) from exc
+        else:
+            if replay_meta_path is not None:
+                try:
+                    _ = load_zenodo_meta(replay_meta_path)
+                except (
+                    OSError,
+                    UnicodeDecodeError,
+                    json.JSONDecodeError,
+                    ValueError,
+                    OverflowError,
+                ) as exc:
+                    raise LtcError.create(
+                        ErrorCode.CLI_IO_ERROR,
+                        "CLI_IO",
+                        f"Invalid --replay-meta {replay_meta_path}: {exc}",
+                        location=str(replay_meta_path),
+                    ) from exc
+            try:
+                meta, shots = load_json_weight_shots(
+                    replay_path,
+                    shot_offset=shot_offset,
+                    max_shots=shots_count,
+                )
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ValueError,
+                OverflowError,
+            ) as exc:
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    f"Invalid weight-trace replay input {replay_path}: {exc}",
+                    location=str(replay_path),
+                ) from exc
+
+        replay_summary = replay_zenodo_slice(
+            mlir_text,
+            witness_text,
+            shots,
+            latency_model,
+            dataset_name=meta.dataset_name,
+            provenance=meta.provenance,
+            config=sim_cfg,
+            seed=seed,
+            max_cycles=max_cycles,
+        )
+        summary_dict = replay_summary.to_dict()
+        out_text = json.dumps(summary_dict, indent=2, ensure_ascii=False) + "\n"
+        out_bytes = out_text.encode("utf-8")
+        if out_path is not None:
+            try:
+                _atomic_write_bytes(out_path, out_bytes)
+            except OSError as exc:
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    f"Failed to write replay output {out_path}: {exc}",
+                    location=str(out_path),
+                ) from exc
+        if as_json:
+            sys.stdout.write(out_text)
+        else:
+            sys.stdout.write(
+                f"REPLAY {replay_summary.dataset_name} "
+                f"shots={replay_summary.shots_replayed} "
+                f"passed={replay_summary.shots_passed} "
+                f"aborted={replay_summary.shots_aborted} "
+                f"invariant_violations={replay_summary.shots_invariant_violation}\n"
+            )
+        return 0 if replay_summary.shots_invariant_violation == 0 else 1
+    except LtcError as exc:
+        return _emit_sim_error(exc, as_json=as_json)
+    except (ValueError, TypeError, OverflowError) as exc:
+        err = LtcError.create(
+            ErrorCode.CLI_IO_ERROR,
+            "CLI_IO",
+            f"Simulation configuration error: {exc}",
+        )
+        return _emit_io_error(err, as_json=as_json)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1319,6 +1684,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "admit":
         return _run_admit(args)
+
+    if args.command == "sim":
+        return _run_sim(args)
 
     return 2
 
