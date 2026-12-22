@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from typing import cast
 
 from qt_ltc.core.errors import ErrorCode, LtcError
@@ -279,15 +280,92 @@ def _block_successors(blk: RawLlvmBlock) -> tuple[str, ...]:
     return ()
 
 
-def _compute_rpo_blocks(func: RawLlvmFunc) -> list[RawLlvmBlock]:
+def _compute_rpo_blocks(func: RawLlvmFunc) -> tuple[list[RawLlvmBlock], dict[str, RawLlvmBlock]]:
     if not func.blocks:
-        return []
-    by_label = {blk.label: blk for blk in func.blocks}
+        return [], {}
+    by_label: dict[str, RawLlvmBlock] = {}
+    for blk in func.blocks:
+        if blk.label in by_label:
+            raise LtcError.create(
+                ErrorCode.PARSE_LLVM_SYNTAX,
+                "QIR_CFG",
+                f"Duplicate block label {blk.label!r} in function {func.name!r}",
+                location=f"fn:{func.name}:{blk.label}",
+            )
+        by_label[blk.label] = blk
+
+    for blk in func.blocks:
+        for succ in _block_successors(blk):
+            if succ not in by_label:
+                raise LtcError.create(
+                    ErrorCode.LTC_UNDEFINED_BLOCK,
+                    "QIR_CFG",
+                    f"Undefined CFG target block {succ!r} in function {func.name!r}",
+                    location=f"fn:{func.name}:{blk.label}",
+                )
+
+    all_pred_counts: dict[str, Counter[str]] = {blk.label: Counter() for blk in func.blocks}
+    for blk in func.blocks:
+        for succ in _block_successors(blk):
+            all_pred_counts[succ][blk.label] += 1
+
+    for blk in func.blocks:
+        for inst in blk.insts:
+            if inst.op != "phi":
+                continue
+            if not inst.phi_in:
+                raise LtcError.create(
+                    ErrorCode.LTC_CFG_MALFORMED,
+                    "QIR_CFG",
+                    f"Empty phi instruction in block {blk.label!r} of function {func.name!r}",
+                    location=f"fn:{func.name}:{blk.label}",
+                )
+            seen_vals: dict[str, str] = {}
+            for pred, val in inst.phi_in:
+                if pred not in by_label:
+                    raise LtcError.create(
+                        ErrorCode.LTC_UNDEFINED_BLOCK,
+                        "QIR_CFG",
+                        f"Undefined phi predecessor block {pred!r} in function {func.name!r}",
+                        location=f"fn:{func.name}:{blk.label}",
+                    )
+                if all_pred_counts[blk.label][pred] == 0:
+                    raise LtcError.create(
+                        ErrorCode.LTC_CFG_MALFORMED,
+                        "QIR_CFG",
+                        f"Phi predecessor {pred!r} does not branch to {blk.label!r} in function {func.name!r}",
+                        location=f"fn:{func.name}:{blk.label}",
+                    )
+                prev_val = seen_vals.get(pred)
+                if prev_val is not None and prev_val != val:
+                    raise LtcError.create(
+                        ErrorCode.LTC_CFG_MALFORMED,
+                        "QIR_CFG",
+                        (
+                            f"Conflicting phi values for predecessor {pred!r} in "
+                            f"{blk.label!r} of function {func.name!r}"
+                        ),
+                        location=f"fn:{func.name}:{blk.label}",
+                    )
+                seen_vals[pred] = val
+            phi_pred_counts = Counter(pred for pred, _ in inst.phi_in)
+            expected_all = all_pred_counts[blk.label]
+            if phi_pred_counts != expected_all:
+                raise LtcError.create(
+                    ErrorCode.LTC_CFG_MALFORMED,
+                    "QIR_CFG",
+                    (
+                        f"Phi incoming predecessors {dict(phi_pred_counts)!r} do not match CFG "
+                        f"predecessors {dict(expected_all)!r} for {blk.label!r} in function {func.name!r}"
+                    ),
+                    location=f"fn:{func.name}:{blk.label}",
+                )
+
     visited: set[str] = set()
     postorder: list[RawLlvmBlock] = []
 
     def dfs(label: str) -> None:
-        if label in visited or label not in by_label:
+        if label in visited:
             return
         visited.add(label)
         blk = by_label[label]
@@ -297,7 +375,7 @@ def _compute_rpo_blocks(func: RawLlvmFunc) -> list[RawLlvmBlock]:
 
     dfs(func.blocks[0].label)
     postorder.reverse()
-    return postorder
+    return postorder, by_label
 
 
 def _project_function(
@@ -305,8 +383,12 @@ def _project_function(
     numbered: dict[str, MdTuple],
     named: dict[str, MdTuple],
 ) -> QirFunc:
-    rpo_blocks = _compute_rpo_blocks(func)
+    rpo_blocks, _by_label = _compute_rpo_blocks(func)
     block_id_map = {blk.label: idx for idx, blk in enumerate(rpo_blocks)}
+    reachable_pred_counts: dict[str, Counter[str]] = {blk.label: Counter() for blk in rpo_blocks}
+    for blk in rpo_blocks:
+        for succ in _block_successors(blk):
+            reachable_pred_counts[succ][blk.label] += 1
 
     # Pass 1: assign canonical SSA names %0, %1, ... from params through RPO blocks
     ssa_map: dict[str, str] = {}
@@ -322,6 +404,21 @@ def _project_function(
         blk_id = block_id_map[blk.label]
         phis = [inst for inst in blk.insts if inst.op == "phi"]
         non_phis = [inst for inst in blk.insts if inst.op != "phi"]
+
+        expected_reach = reachable_pred_counts[blk.label]
+        for phi_inst in phis:
+            phi_pred_counts = Counter(pred for pred, _ in phi_inst.phi_in)
+            if phi_pred_counts != expected_reach:
+                raise LtcError.create(
+                    ErrorCode.LTC_CFG_MALFORMED,
+                    "QIR_CFG",
+                    (
+                        f"Phi incoming predecessors {dict(phi_pred_counts)!r} do not match "
+                        f"reachable predecessors {dict(expected_reach)!r} for {blk.label!r} "
+                        f"in function {func.name!r}"
+                    ),
+                    location=f"fn:{func.name}:{blk.label}",
+                )
 
         # Deterministic sort for multiple phis in one block by (ty, sorted incoming edges)
         def _phi_sort_key(phi_inst: RawLlvmInst) -> tuple[str, tuple[tuple[int, str], ...]]:

@@ -47,8 +47,9 @@ src/qt_ltc/
 │   ├── buffer.py          # [M5a] Async direct->distill->discard pool + full-batch commit guard
 │   ├── simulator.py       # [M5a] simulate() driver: verify, CFG walk, event loop, schema-validated audit-log emission
 │   └── zenodo_replay.py   # [M5c] Pure-stdlib Willow/Sycamore .b8 & JSONL replay adapter + HeavyTailLatencyModel
-└── cli/                   # User-facing CLI (qt-ltc)
-    └── main.py            # Subcommands: verify, synth-lut, admit, sim (all implemented)
+└── cli/                   # User-facing CLIs (`qt-ltc`, `qir-canonical`)
+    ├── main.py            # `qt-ltc` subcommands: verify, synth-lut, admit, sim (all implemented)
+    └── qir_canonical.py   # [M5d] Standalone `qir-canonical` CLI (.ll/.bc -> JCS + SHA-256)
 ```
 
 ### Mandatory Import Matrix
