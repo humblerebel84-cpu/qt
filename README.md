@@ -111,7 +111,7 @@ qt-ltc sim \
 
 ### `qir-canonical`
 
-Project textual QIR (`.ll`) or LLVM bitcode (`.bc`) into canonical RFC 8785 JCS JSON and SHA-256 digests (`--strip-witness-hash` enforces `admitted[11] == ""` per `qir_ltc_projection_jcs_v1` and `schemas/qir_projection.schema.json`; default mode preserves valid `""` or `sha256:<64-hex>` stamps under `qir_ltc_projection_jcs_v1_stamped`):
+Project textual QIR (`.ll`) or LLVM bitcode (`.bc`) into canonical RFC 8785 JCS JSON and SHA-256 digests (`--strip-witness-hash` is the strict `schemas/qir_projection.schema.json` conforming path enforcing `admitted[11] == ""` per `qir_ltc_projection_jcs_v1`; default stamped mode validates `admitted[11]` under `allow_stamped_witness_hash=True` with `qir_ltc_projection_jcs_v1_stamped`, while keeping raw `projection_version = "qir_ltc_projection_jcs_v1"` and any nonblank `module_metadata.admitted[11]`, so stamped output fails strict `schemas/qir_projection.schema.json:65`):
 
 ```bash
 qir-canonical out/admitted/distributed_t_gadget_tail.ll --strip-witness-hash --hash-only
