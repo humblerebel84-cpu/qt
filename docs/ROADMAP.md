@@ -91,7 +91,8 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 ---
 
 ## Milestone 5 — Discrete-Event Supervisor Simulator & Real Noise Replay
-**Goal:** Validate runtime enforcement semantics against Stim trajectories (`M5a`, complete), Hypothesis property & determinism suites (`M5b`, complete), and offline Willow/Sycamore `.b8` syndrome datasets (`M5c`, complete) (`src/qt_ltc/sim/`).
+**Goal:** Validate runtime enforcement semantics against Stim trajectories (`M5a`), Hypothesis property & determinism suites (`M5b`), offline Willow/Sycamore `.b8` syndrome datasets (`M5c`), and standalone `v0.1.0` canonicalization/release readiness (`M5d`) (`src/qt_ltc/sim/`, `src/qt_ltc/cli/`).
+**Status:** **DONE** — M5a–M5d complete and verified for `v0.1.0`. (`refill` seam runtime semantics deferred to `v0.2`; checked-in replay fixture is labeled `synthetic_zenodo_schema_sample`.)
 
 **Deliverables:**
 - **M5a — Discrete-event supervisor core (complete and verified):**
@@ -105,11 +106,15 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
   - Randomized stateful FSM safety/liveness checks, full-runtime `simulate()` safety/liveness properties, `sim_audit_log.schema.json` corpus validation, and cross-`PYTHONHASHSEED` determinism checks.
 - **M5c — Zenodo replay adapter & `qt-ltc sim` CLI (`src/qt_ltc/sim/zenodo_replay.py`, complete and verified):**
   - Pure-stdlib offline `.b8` LSB-first bit-packed decoder and JSON/JSONL per-round syndrome weight trace loader alongside overflow-safe parameterized `HeavyTailLatencyModel` $S(t \mid \delta, w)$, full syndrome-horizon cycle advancement (`max(planned_end_cycle, len(round_weights))`), and `qt-ltc sim` CLI subcommand + `wheel-smoke` CI coverage.
+- **M5d — Standalone `qir-canonical` & `v0.1.0` release wrap-up (complete and verified):**
+  - Standalone `qir-canonical` CLI (`src/qt_ltc/cli/qir_canonical.py`) supporting `.ll`/`.bc` inputs, `--strip-witness-hash` (strict `qir_projection.schema.json` `admitted[11] == ""` mode matching V10b `verified_qir_hash`) and default stamped mode (`qir_ltc_projection_jcs_v1_stamped` validating `admitted[11]` as `""` or `sha256:<64-hex>`), `--hash-only`, atomic non-same-file `--out`, and UTF-8 LF stdout/stderr output.
+  - CI `wheel-smoke` parity assertions (`qir-canonical <admitted.ll|admitted.bc> --strip-witness-hash --hash-only == verified_qir_hash`) and engineering field survey (`docs/FIELD_SURVEY_2026.md`).
 
-**Exit Criteria:**
+**Exit Criteria (all completed — M5a–M5d):**
 - [x] (**M5a**) Property tests verify across 10,000+ simulated events: zero Tier-1 discards after `MERGE_COMMITTED`, zero double-debited idle ticks, zero AWG commits mid-window, zero premature window truncations during `D_buf` shrink, and zero mid-merge starvation when full-batch guard holds.
 - [x] (**M5b**) Hypothesis FSM/runtime safety & liveness properties, audit-log schema fuzzing, and cross-`PYTHONHASHSEED` determinism tests pass under both derandomized and randomized runs.
-- [x] (**M5c**) Replay harness completes cleanly over offline Willow/Sycamore-layout syndrome data and outputs schema-validated Tier-1/2/3/4 incident and budget audit logs via `qt-ltc sim`.
+- [x] (**M5c**) Replay harness completes cleanly over offline Willow/Sycamore-layout syndrome data (`synthetic_zenodo_schema_sample`) and outputs schema-validated Tier-1/2/3/4 incident and budget audit logs via `qt-ltc sim`.
+- [x] (**M5d**) Standalone `qir-canonical` matches `verified_qir_hash` identically across `.ll` and `.bc` artifacts in both unit tests and installed `wheel-smoke` CI, with `v0.1.0` docs reconciled.
 
 ---
 

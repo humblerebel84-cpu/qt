@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qt-ltc"
-version = "1.0.0"
+version = "0.1.0"
 description = "Logical Timing Contract (ltc v1.0) verifier, canonicalizers, Stim defect-envelope analyser, and admission gate."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -30,6 +30,7 @@ dev = [
 
 [project.scripts]
 qt-ltc = "qt_ltc.cli.main:main"
+qir-canonical = "qt_ltc.cli.qir_canonical:main"
 
 [tool.setuptools]
 package-dir = { "" = "src", "qt_ltc._schemas" = "schemas" }

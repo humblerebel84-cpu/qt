@@ -4,19 +4,19 @@ A machine-checkable Logical Timing Contract (`ltc` v1.0) verifier, canonicalizer
 
 ## Status
 
-**Milestones M0–M5c — complete and verified.** Lint, formatting, strict typing, unit/conformance/property tests, and determinism/V10 checks are enforced in CI on Linux and Windows.
+**Milestones M0–M5 — complete and verified (`v0.1.0`).** Lint, formatting, strict typing, unit/conformance/property tests, determinism/V10 checks, and packaged wheel smoke checks are enforced in CI on Linux and Windows.
 
-Implemented today:
+Implemented in `v0.1.0`:
 - `ltc v1.0` MLIR verification (`V1`–`V10c` invariants) and default-deny `qir_ltc_projection_jcs_v1` QIR projection
 - Deterministic MLIR canonicalization and dual-hash cryptographic witnessing (`verified_ir_hash`, `verified_qir_hash`, `witness_hash`)
-- LLVM QIR lowering and bitcode round-trip via `llvmlite`
+- LLVM QIR lowering and bitcode round-trip via `llvmlite`, plus the standalone `qir-canonical` CLI for `.ll`/`.bc` canonical JCS projection and `verified_qir_hash` auditing
 - Stim SI1000 defect-envelope template LUT synthesis (`qt-ltc synth-lut`)
 - Three-pass admission pipeline (`ltc-envelope-synth`, `ltc-qsink-schedule`, `ltc-hazard-verify`), non-monotonic `(d, pool)` sweep over `min_eps_wc` / `min_t_prog` / `min_t_prog_x_eps_wc`, and fail-closed stall-model evaluation (`prefill`, `timeout`, certified `correlated_queue_plugin`)
 - End-to-end `qt-ltc admit` CLI that assembles and stamps `.mlir`, `.ll`/`.bc`, and schema-validated `.witness.json` bundles and self-verifies them under `qt-ltc verify`
 - Milestone 5a–5c discrete-event runtime supervisor simulator (`src/qt_ltc/sim/`: 4-tier escalation, physical-cycle epoch write fence, monotonic `D_buf` shrink, async `direct -> distill -> discard` pool, Hypothesis property & cross-`PYTHONHASHSEED` determinism suites, pure-stdlib `.b8`/JSONL Zenodo replay adapter `zenodo_replay.py`, heavy-tail latency model `HeavyTailLatencyModel`, and `qt-ltc sim` CLI subcommand)
 
-Not yet implemented:
-- Standalone `qir-canonical` tool (Milestone 5d release prep / deferred v1.1+ items)
+Deferred to `v0.2` / `v1.1+`:
+- Runtime `refill` seam semantics, `DEGRADED` watermark thresholds, cyclic CFG support, and `FTQC` MLIR dialect / qLDPC code-family extensions (see [FIELD_SURVEY_2026.md](docs/FIELD_SURVEY_2026.md) and [ROADMAP.md](docs/ROADMAP.md))
 
 ## Install (from source)
 
@@ -109,12 +109,22 @@ qt-ltc sim \
   --json
 ```
 
+### `qir-canonical`
+
+Project textual QIR (`.ll`) or LLVM bitcode (`.bc`) into canonical RFC 8785 JCS JSON and SHA-256 digests (`--strip-witness-hash` enforces `admitted[11] == ""` per `qir_ltc_projection_jcs_v1` and `schemas/qir_projection.schema.json`; default mode preserves valid `""` or `sha256:<64-hex>` stamps under `qir_ltc_projection_jcs_v1_stamped`):
+
+```bash
+qir-canonical out/admitted/distributed_t_gadget_tail.ll --strip-witness-hash --hash-only
+qir-canonical out/admitted/distributed_t_gadget_tail.bc --strip-witness-hash --out out/qir_proj.json --json
+```
+
 ## Documentation
 
 - [SPEC_LTC_V1.md](docs/SPEC_LTC_V1.md) — normative specification
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — system design
 - [DECISIONS.md](docs/DECISIONS.md) — ADRs
 - [ROADMAP.md](docs/ROADMAP.md) — milestones M0–M5
+- [FIELD_SURVEY_2026.md](docs/FIELD_SURVEY_2026.md) — hardware/control landscape and post-`v0.1.0` priorities
 
 ## License
 

@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
+import io
 import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, TextIO, cast
+
+if TYPE_CHECKING:
+    from _typeshed import SupportsWrite
 
 from qt_ltc.core.errors import Diagnostic, ErrorCode, LtcError, VerificationResult
 from qt_ltc.core.mlir_parser import parse_mlir
@@ -72,22 +78,114 @@ def _read_text_safe(path: Path, label: str) -> str:
         ) from exc
 
 
+def _reconfigure_text_stream(stream: TextIO) -> None:
+    if isinstance(stream, io.TextIOWrapper):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="strict", newline="\n")
+        except (AttributeError, OSError, ValueError):
+            return
+
+
+def _configure_stdio_utf8_lf() -> None:
+    """Force UTF-8 + Unix LF on stdout/stderr across Windows consoles and pipes."""
+    _reconfigure_text_stream(sys.stdout)
+    _reconfigure_text_stream(sys.stderr)
+
+
+def _silence_broken_pipe_fd(stream: object) -> None:
+    fileno = getattr(stream, "fileno", None)
+    if not callable(fileno):
+        return
+    try:
+        fd = fileno()
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+        return
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        return
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull_fd, fd)
+    except OSError:
+        return
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(devnull_fd)
+
+
+def _write_text_stream(stream: SupportsWrite[str], text: str) -> None:
+    normalized = text.replace("\r\n", "\n")
+    try:
+        utf8_bytes = normalized.encode("utf-8")
+        safe_text = normalized
+    except UnicodeEncodeError:
+        utf8_bytes = normalized.encode("utf-8", errors="backslashreplace")
+        safe_text = utf8_bytes.decode("utf-8")
+    try:
+        enc = getattr(stream, "encoding", None)
+        buf = getattr(stream, "buffer", None)
+        if (
+            isinstance(enc, str)
+            and enc.lower().replace("-", "") != "utf8"
+            and hasattr(buf, "write")
+        ):
+            raw_buf = cast(Any, buf)
+            raw_buf.write(utf8_bytes)
+            flush_buf = getattr(raw_buf, "flush", None)
+            if callable(flush_buf):
+                flush_buf()
+            return
+        stream.write(safe_text)
+        flush_stream = getattr(stream, "flush", None)
+        if callable(flush_stream):
+            flush_stream()
+    except BrokenPipeError:
+        _silence_broken_pipe_fd(stream)
+    except OSError as exc:
+        if getattr(exc, "errno", None) in (errno.EPIPE, errno.EINVAL, errno.EBADF):
+            _silence_broken_pipe_fd(stream)
+            return
+        raise
+    except ValueError:
+        return
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser routing help and error messages safely across closed pipes."""
+
+    def _print_message(self, message: str, file: SupportsWrite[str] | None = None) -> None:
+        if not message:
+            return
+        target: SupportsWrite[str] = file if file is not None else sys.stderr
+        _write_text_stream(target, message)
+
+
+def _write_stdout(text: str) -> None:
+    _write_text_stream(sys.stdout, text)
+
+
+def _write_stderr(text: str) -> None:
+    _write_text_stream(sys.stderr, text)
+
+
 def _emit_io_error(exc: LtcError, *, as_json: bool) -> int:
     if as_json:
         res = VerificationResult(passed=False, diagnostics=exc.diagnostics)
-        sys.stdout.write(_result_to_json(res) + "\n")
+        _write_stdout(_result_to_json(res) + "\n")
     else:
         for diag in exc.diagnostics:
-            sys.stderr.write(f"error: [{diag.code.value}] {diag.message}\n")
+            _write_stderr(f"error: [{diag.code.value}] {diag.message}\n")
     return 2
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+def _build_parser() -> _SafeArgumentParser:
+    parser = _SafeArgumentParser(
         prog="qt-ltc",
         description="Logical Timing Contract (ltc v1.0) verifier and admission toolchain.",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=_SafeArgumentParser)
 
     verify_cmd = sub.add_parser(
         "verify",
@@ -462,18 +560,18 @@ def _run_synth_lut(args: argparse.Namespace) -> int:
             ],
             "warnings": list(synth_res.warnings),
         }
-        sys.stdout.write(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+        _write_stdout(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
     else:
-        sys.stdout.write(f"SYNTHESIZED {out_path} ({len(synth_res.entries)} templates)\n")
+        _write_stdout(f"SYNTHESIZED {out_path} ({len(synth_res.entries)} templates)\n")
         for s in synth_res.stats:
-            sys.stderr.write(
+            _write_stderr(
                 f"  id={s.id} kind={s.kind} d_eff={s.d_eff} shots={s.shots} "
                 f"k_fail={s.k_fail} k_raw_fail={s.k_raw_fail} "
                 f"p_cyc={s.p_cyc:.3e} w_cut={s.w_cut} d_eps_drop={s.d_eps_drop:.3e} "
                 f"t_dec_ns={s.t_dec_ns}\n"
             )
         for w in synth_res.warnings:
-            sys.stderr.write(f"  warning: {w}\n")
+            _write_stderr(f"  warning: {w}\n")
 
     return 0
 
@@ -1308,9 +1406,9 @@ def _run_admit(args: argparse.Namespace) -> int:
                         for item in cast(list[Any], result.witness.get("passes", []))
                     ],
                 }
-                sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+                _write_stdout(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
             else:
-                sys.stdout.write(
+                _write_stdout(
                     f"ADMIT d={result.selected_d} pool={result.selected_pool} "
                     f"witness_hash={bundle.witness_hash}\n"
                 )
@@ -1328,11 +1426,11 @@ def _run_admit(args: argparse.Namespace) -> int:
                 "witness": str(witness_path),
                 "diagnostics": _diagnostics_payload(result.diagnostics),
             }
-            sys.stdout.write(json.dumps(reject_payload, indent=2, ensure_ascii=False) + "\n")
+            _write_stdout(json.dumps(reject_payload, indent=2, ensure_ascii=False) + "\n")
         else:
-            sys.stdout.write("REJECT\n")
+            _write_stdout("REJECT\n")
             for diag in result.diagnostics:
-                sys.stdout.write(f"  [{diag.code.value}] ({diag.invariant}) {diag.message}\n")
+                _write_stdout(f"  [{diag.code.value}] ({diag.invariant}) {diag.message}\n")
         return 1
     except (LtcError, OSError) as exc:
         _restore_outputs(prior_outputs, attempted_paths)
@@ -1502,9 +1600,9 @@ def _run_sim(args: argparse.Namespace) -> int:
                         location=str(out_path),
                     ) from exc
             if as_json:
-                sys.stdout.write(out_text)
+                _write_stdout(out_text)
             else:
-                sys.stdout.write(
+                _write_stdout(
                     f"{sim_result.verdict} total_cycles={sim_result.total_cycles} "
                     f"incidents={len(sim_result.incidents)} "
                     f"guard_violations={len(sim_result.guard_violations)}\n"
@@ -1602,9 +1700,9 @@ def _run_sim(args: argparse.Namespace) -> int:
                     location=str(out_path),
                 ) from exc
         if as_json:
-            sys.stdout.write(out_text)
+            _write_stdout(out_text)
         else:
-            sys.stdout.write(
+            _write_stdout(
                 f"REPLAY {replay_summary.dataset_name} "
                 f"shots={replay_summary.shots_replayed} "
                 f"passed={replay_summary.shots_passed} "
@@ -1624,6 +1722,7 @@ def _run_sim(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_stdio_utf8_lf()
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -1693,13 +1792,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _emit_result(result: VerificationResult, *, as_json: bool) -> None:
     if as_json:
-        sys.stdout.write(_result_to_json(result) + "\n")
+        _write_stdout(_result_to_json(result) + "\n")
     elif result.passed:
-        sys.stdout.write("PASS\n")
+        _write_stdout("PASS\n")
     else:
-        sys.stdout.write("FAIL\n")
+        _write_stdout("FAIL\n")
         for diag in result.diagnostics:
-            sys.stdout.write(f"  [{diag.code.value}] ({diag.invariant}) {diag.message}\n")
+            _write_stdout(f"  [{diag.code.value}] ({diag.invariant}) {diag.message}\n")
 
 
 if __name__ == "__main__":

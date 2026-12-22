@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
+from referencing.exceptions import Unresolvable as ReferencingUnresolvable
 
 from qt_ltc.core.errors import Diagnostic, ErrorCode, LtcError, VerificationResult
 from qt_ltc.core.jcs_hash import JsonValue, sha256_bytes
@@ -37,24 +38,51 @@ def _compile_validator(digest: str, raw_text: str) -> Draft202012Validator:
     return validator
 
 
+def _load_schema_text(schema_name: str, explicit_path: Path | None) -> str:
+    if explicit_path is not None:
+        return explicit_path.read_text(encoding="utf-8")
+    repo_file = Path(__file__).resolve().parents[3] / "schemas" / schema_name
+    if repo_file.is_file():
+        return repo_file.read_text(encoding="utf-8")
+    return (
+        importlib.resources.files("qt_ltc._schemas")
+        .joinpath(schema_name)
+        .read_text(encoding="utf-8")
+    )
+
+
 def _load_schema_validator(
     schema_name: str,
     explicit_path: Path | None,
 ) -> Draft202012Validator:
-    if explicit_path is not None:
-        raw_text = explicit_path.read_text(encoding="utf-8")
-    else:
-        repo_file = Path(__file__).resolve().parents[3] / "schemas" / schema_name
-        if repo_file.is_file():
-            raw_text = repo_file.read_text(encoding="utf-8")
-        else:
-            raw_text = (
-                importlib.resources.files("qt_ltc._schemas")
-                .joinpath(schema_name)
-                .read_text(encoding="utf-8")
-            )
+    raw_text = _load_schema_text(schema_name, explicit_path)
     digest = sha256_bytes(raw_text.encode("utf-8"))
     return _compile_validator(digest, raw_text)
+
+
+def _load_stamped_qir_validator(explicit_path: Path | None) -> Draft202012Validator:
+    raw_text = _load_schema_text("qir_projection.schema.json", explicit_path)
+    raw_obj: Any = json.loads(raw_text)
+    if isinstance(raw_obj, dict):
+        props = raw_obj.get("properties")
+        if isinstance(props, dict):
+            meta = props.get("module_metadata")
+            if isinstance(meta, dict):
+                meta_props = meta.get("properties")
+                if isinstance(meta_props, dict):
+                    admitted = meta_props.get("admitted")
+                    if isinstance(admitted, dict):
+                        items = admitted.get("prefixItems")
+                        if isinstance(items, list) and len(items) == 12:
+                            items[11] = {
+                                "anyOf": [
+                                    {"const": ""},
+                                    {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                                ]
+                            }
+    stamped_text = json.dumps(raw_obj, sort_keys=True, separators=(",", ":"))
+    digest = sha256_bytes(stamped_text.encode("utf-8"))
+    return _compile_validator(digest, stamped_text)
 
 
 def _validate_with_schema(
@@ -63,9 +91,14 @@ def _validate_with_schema(
     schema_name: str,
     explicit_path: Path | None,
     root_loc: str,
+    validator_override: Draft202012Validator | None = None,
 ) -> Diagnostic | None:
     try:
-        validator = _load_schema_validator(schema_name, explicit_path)
+        validator = (
+            validator_override
+            if validator_override is not None
+            else _load_schema_validator(schema_name, explicit_path)
+        )
     except (OSError, ModuleNotFoundError, TypeError) as exc:
         return Diagnostic(
             code=ErrorCode.CLI_IO_ERROR,
@@ -90,7 +123,7 @@ def _validate_with_schema(
             message=exc.message,
             location=".".join(str(p) for p in exc.path) or root_loc,
         )
-    except (SchemaError, ValueError) as exc:
+    except (SchemaError, ValueError, ReferencingUnresolvable) as exc:
         return Diagnostic(
             code=ErrorCode.SCHEMA_VALIDATION_FAILED,
             invariant="SCHEMA",
@@ -125,6 +158,45 @@ def validate_sim_audit_log_schema(
         schema_name="sim_audit_log.schema.json",
         explicit_path=schema_path,
         root_loc="sim_audit_log",
+    )
+
+
+def validate_qir_projection_schema(
+    projection: Mapping[str, JsonValue],
+    *,
+    schema_path: Path | None = None,
+    allow_stamped_witness_hash: bool = False,
+) -> Diagnostic | None:
+    """Validate a QIR projection dictionary against qir_projection.schema.json."""
+    if not allow_stamped_witness_hash:
+        return _validate_with_schema(
+            projection,
+            schema_name="qir_projection.schema.json",
+            explicit_path=schema_path,
+            root_loc="qir.$",
+        )
+    try:
+        override = _load_stamped_qir_validator(schema_path)
+    except (OSError, ModuleNotFoundError, TypeError) as exc:
+        return Diagnostic(
+            code=ErrorCode.CLI_IO_ERROR,
+            invariant="IO",
+            message=f"Failed to read schema 'qir_projection.schema.json': {exc}",
+            location="qir.$",
+        )
+    except (SchemaError, json.JSONDecodeError, ValueError) as exc:
+        return Diagnostic(
+            code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+            invariant="SCHEMA",
+            message=f"Invalid schema 'qir_projection.schema.json': {exc}",
+            location="qir.$",
+        )
+    return _validate_with_schema(
+        projection,
+        schema_name="qir_projection.schema.json",
+        explicit_path=schema_path,
+        root_loc="qir.$",
+        validator_override=override,
     )
 
 

@@ -92,6 +92,7 @@ jobs:
               bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
               pip_exe = bin_dir / ("pip.exe" if os.name == "nt" else "pip")
               cli_exe = bin_dir / ("qt-ltc.exe" if os.name == "nt" else "qt-ltc")
+              qir_canon_exe = bin_dir / ("qir-canonical.exe" if os.name == "nt" else "qir-canonical")
               subprocess.run([str(pip_exe), "install", str(wheel_path)], check=True)
 
               subprocess.run(
@@ -271,3 +272,48 @@ jobs:
               assert sim_replay_payload["shots_replayed"] == 4
               assert sim_replay_payload["shots_invariant_violation"] == 0
               assert len(sim_replay_payload["audit_logs"]) == 4
+
+              witness_data = json.loads(admitted_witness.read_text(encoding="utf-8"))
+              expected_qir_hash = witness_data["verified_qir_hash"]
+
+              qc_ll = subprocess.run(
+                  [str(qir_canon_exe), str(admitted_ll), "--strip-witness-hash", "--hash-only"],
+                  cwd=tmp_path,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              assert qc_ll.returncode == 0, f"qir-canonical .ll failed: {qc_ll.stderr}"
+
+              qc_bc = subprocess.run(
+                  [str(qir_canon_exe), str(admitted_bc), "--strip-witness-hash", "--hash-only"],
+                  cwd=tmp_path,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              assert qc_bc.returncode == 0, f"qir-canonical .bc failed: {qc_bc.stderr}"
+              assert qc_ll.stdout.strip() == expected_qir_hash
+              assert qc_bc.stdout.strip() == expected_qir_hash
+
+              proj_out = tmp_path / "proj.json"
+              qc_out = subprocess.run(
+                  [
+                      str(qir_canon_exe),
+                      str(admitted_ll),
+                      "--strip-witness-hash",
+                      "--out",
+                      str(proj_out),
+                  ],
+                  cwd=tmp_path,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              assert qc_out.returncode == 0, f"qir-canonical --out failed: {qc_out.stderr}"
+              assert proj_out.is_file() and proj_out.stat().st_size > 0
+              proj_payload = json.loads(proj_out.read_text(encoding="utf-8"))
+              assert proj_payload["projection_version"] == "qir_ltc_projection_jcs_v1"
