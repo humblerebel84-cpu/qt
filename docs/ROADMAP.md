@@ -107,7 +107,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - **M5c — Zenodo replay adapter & `qt-ltc sim` CLI (`src/qt_ltc/sim/zenodo_replay.py`, complete and verified):**
   - Pure-stdlib offline `.b8` LSB-first bit-packed decoder and JSON/JSONL per-round syndrome weight trace loader alongside overflow-safe parameterized `HeavyTailLatencyModel` $S(t \mid \delta, w)$, full syndrome-horizon cycle advancement (`max(planned_end_cycle, len(round_weights))`), and `qt-ltc sim` CLI subcommand + `wheel-smoke` CI coverage.
 - **M5d — Standalone `qir-canonical` & `v0.1.0` release wrap-up (complete and verified):**
-  - Standalone `qir-canonical` CLI (`src/qt_ltc/cli/qir_canonical.py`) supporting `.ll`/`.bc` inputs, `--strip-witness-hash` (strict `qir_projection.schema.json` `admitted[11] == ""` mode matching V10b `verified_qir_hash`) and default stamped mode (`qir_ltc_projection_jcs_v1_stamped` validating `admitted[11]` as `""` or `sha256:<64-hex>`), `--hash-only`, atomic non-same-file `--out`, and UTF-8 LF stdout/stderr output.
+  - Standalone `qir-canonical` CLI (`src/qt_ltc/cli/qir_canonical.py`) supporting `.ll`/`.bc` inputs, `--strip-witness-hash` (the strict `schemas/qir_projection.schema.json`-conforming path enforcing `admitted[11] == ""` matching V10b `verified_qir_hash`) and default stamped mode (`qir_ltc_projection_jcs_v1_stamped`, valid only with `allow_stamped_witness_hash=True` — raw JSON keeps `projection_version = "qir_ltc_projection_jcs_v1"` with a nonblank `module_metadata.admitted[11]`, which fails strict `schemas/qir_projection.schema.json:65`), `--hash-only`, atomic non-same-file `--out`, and UTF-8 LF stdout/stderr output.
   - CI `wheel-smoke` parity assertions (`qir-canonical <admitted.ll|admitted.bc> --strip-witness-hash --hash-only == verified_qir_hash`) and engineering field survey (`docs/FIELD_SURVEY_2026.md`).
 
 **Exit Criteria (all completed — M5a–M5d):**
@@ -121,6 +121,9 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 ## Deferred to v1.1 / v2.0 (With `qSink`)
 
 - Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation (coupled with `qSink` multi-block code sinking).
+- Discrete-event horizon and idle-component accounting (`v0.1.1` Track 1 audit item 3.2):
+  - A queued op draining after `FENCED` / `REROUTING` / `RESETTING` that finishes past global `planned_end_cycle` stops receiving auto `VerdictOntimeEvent`s and returns `PASS` with a nonzero trailing `eps_suffix`.
+  - Idle components (`before` their first op or `between` ops) still receive auto `VerdictOntimeEvent` debits across cycles `< planned_end_cycle` while holding their initial/downstream `eps_suffix`.
 
 ---
 

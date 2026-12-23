@@ -617,3 +617,105 @@ def test_m1_m2_default_machine_sanitization_and_strict_int_math_guards() -> None
         with pytest.raises(LtcError) as exc_pr:
             per_cycle_hazard(0.5, cast(Any, bad_r))
         assert exc_pr.value.diagnostic.code == ErrorCode.CLI_IO_ERROR
+
+
+def test_adr016_mod2_per_cycle_hazard_and_per_trigger_d_eps_drop() -> None:
+    """Verify ADR-016 mod-2 conversion boundaries and per-trigger d_eps_drop semantics."""
+    # Exact mod-2 boundaries: 0.0 -> 0.0, 0.499999 -> mod-2 closed form, 0.5 -> 0.5, 1.0 -> 0.5.
+    assert per_cycle_hazard(0.0, 30) == 0.0
+    p_near_half = 0.499999
+    expected_near_half = 0.5 * (1.0 - math.pow(1.0 - 2.0 * p_near_half, 1.0 / 30.0))
+    assert per_cycle_hazard(p_near_half, 30) == pytest.approx(expected_near_half, abs=1e-15)
+    assert 0.0 < per_cycle_hazard(p_near_half, 30) < 0.5
+    assert per_cycle_hazard(0.5, 30) == 0.5
+    assert per_cycle_hazard(1.0, 30) == 0.5
+
+    p_sample = 0.12986
+    expected_sample = 0.5 * (1.0 - math.pow(1.0 - 2.0 * p_sample, 1.0 / 30.0))
+    assert per_cycle_hazard(p_sample, 30) == pytest.approx(expected_sample, abs=1e-15)
+
+    for bad_p in (-1e-12, 1.0 + 1e-12, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(LtcError) as exc_bad:
+            per_cycle_hazard(bad_p, 30)
+        assert exc_bad.value.diagnostic.code == ErrorCode.CLI_IO_ERROR
+
+    raw_prof = json.loads(PROFILE_JSON.read_text(encoding="utf-8"))
+    raw_prof["d"] = 5
+
+    # Tail branch (n_tail >= 100): per-trigger wilson_ucb without 1/rounds shrinkage.
+    raw_prof["p_phys"] = 0.02
+    noisy_prof = profile_from_mapping(raw_prof)
+    res_tail = synthesize_template_lut(
+        noisy_prof,
+        templates=("clean",),
+        rounds=10,
+        shots=1000,
+        alpha_cut=0.25,
+        seed=5,
+    )
+    stat_tail = res_tail.stats[0]
+    assert stat_tail.n_tail >= 100
+    assert stat_tail.used_tail_fallback is False
+    expected_tail_drop = min(0.5, wilson_upper_bound(stat_tail.k_tail_fail, stat_tail.n_tail))
+    assert res_tail.entries[0].d_eps_drop == pytest.approx(expected_tail_drop, abs=1e-15)
+    assert res_tail.entries[0].d_eps_drop <= 0.5
+
+    # Fallback branch (n_tail < 100): fail-closed per-trigger min(0.5, wilson_ucb(k_raw_fail, shots)).
+    raw_prof["p_phys"] = 0.003
+    std_prof = profile_from_mapping(raw_prof)
+    res_fb = synthesize_template_lut(
+        std_prof,
+        templates=("clean",),
+        rounds=30,
+        shots=2000,
+        alpha_cut=1e-5,
+        seed=0,
+    )
+    stat_fb = res_fb.stats[0]
+    assert stat_fb.n_tail < 100
+    assert stat_fb.used_tail_fallback is True
+    expected_fb_drop = min(0.5, wilson_upper_bound(stat_fb.k_raw_fail, stat_fb.shots))
+    assert res_fb.entries[0].d_eps_drop == pytest.approx(expected_fb_drop, abs=1e-15)
+    assert 0.4 < res_fb.entries[0].d_eps_drop <= 0.5
+
+
+def test_adr016_d_eps_drop_clamps_to_half_when_wilson_exceeds_half() -> None:
+    """Explicitly exercise min(0.5, wilson_ucb(...)) clamping when raw Wilson UCB > 0.5."""
+    raw_prof = json.loads(PROFILE_JSON.read_text(encoding="utf-8"))
+    raw_prof["d"] = 5
+
+    # 1. Fallback branch (used_tail_fallback=True) with high p_phys pushes wilson_ucb > 0.5.
+    raw_prof["p_phys"] = 0.015
+    fb_prof = profile_from_mapping(raw_prof)
+    res_fb = synthesize_template_lut(
+        fb_prof,
+        templates=("clean",),
+        rounds=30,
+        shots=400,
+        alpha_cut=1e-5,
+        seed=0,
+    )
+    stat_fb = res_fb.stats[0]
+    assert stat_fb.n_tail < 100
+    assert stat_fb.used_tail_fallback is True
+    assert wilson_upper_bound(stat_fb.k_raw_fail, stat_fb.shots) > 0.5
+    assert res_fb.entries[0].d_eps_drop == 0.5
+    assert 0.0 < res_fb.entries[0].p_cyc <= 0.5
+
+    # 2. Tail branch (used_tail_fallback=False) with n_tail >= 100 and tail failure UCB > 0.5.
+    raw_prof["p_phys"] = 0.04
+    tail_prof = profile_from_mapping(raw_prof)
+    res_tail = synthesize_template_lut(
+        tail_prof,
+        templates=("clean",),
+        rounds=15,
+        shots=1000,
+        alpha_cut=0.25,
+        seed=0,
+    )
+    stat_tail = res_tail.stats[0]
+    assert stat_tail.n_tail >= 100
+    assert stat_tail.used_tail_fallback is False
+    assert wilson_upper_bound(stat_tail.k_tail_fail, stat_tail.n_tail) > 0.5
+    assert res_tail.entries[0].d_eps_drop == 0.5
+    assert 0.0 < res_tail.entries[0].p_cyc <= 0.5

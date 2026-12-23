@@ -221,7 +221,11 @@ def wilson_upper_bound(k: int, n: int, *, z: float = _WILSON_Z_95) -> float:
 
 
 def per_cycle_hazard(p_total: float, rounds: int) -> float:
-    """Convert total N-round failure rate to per-physical-QEC-cycle hazard."""
+    """Convert total N-round logical parity error rate via ADR-016 mod-2 formula.
+
+    For ``0.0 < p_total < 0.5``, solves ``(1 - 2 * p_total) = (1 - 2 * p_cyc) ** rounds``;
+    for ``p_total >= 0.5``, clamps continuously to ``0.5`` (complete parity randomization).
+    """
     rounds_int = _require_plain_int(cast(object, rounds), "rounds")
     if rounds_int <= 0:
         raise LtcError.create(
@@ -251,9 +255,10 @@ def per_cycle_hazard(p_total: float, rounds: int) -> float:
         )
     if p_val <= 0.0:
         return 0.0
-    if p_val >= 1.0:
-        return 1.0
-    return min(1.0, max(0.0, 1.0 - math.pow(1.0 - p_val, 1.0 / float(rounds_int))))
+    if p_val >= 0.5:
+        return 0.5
+    per_cyc = 0.5 * (1.0 - math.pow(1.0 - 2.0 * p_val, 1.0 / float(rounds_int)))
+    return min(0.5, max(0.0, per_cyc))
 
 
 def _is_valid_lut_sym(sym: str) -> bool:
@@ -406,12 +411,11 @@ def _synthesize_single_template(
     if n_tail >= _MIN_TAIL_EVENTS:
         used_tail_fallback = False
         p_tail_upper = wilson_upper_bound(k_tail_fail, n_tail)
-        d_eps_drop = min(1.0, max(0.0, per_cycle_hazard(p_tail_upper, rounds)))
+        d_eps_drop = min(0.5, max(0.0, p_tail_upper))
     else:
         used_tail_fallback = True
         p_unrec_upper = wilson_upper_bound(k_raw_fail, shots)
-        p_unrec_cyc = per_cycle_hazard(p_unrec_upper, rounds)
-        d_eps_drop = min(1.0, max(p_cyc, p_unrec_cyc))
+        d_eps_drop = min(0.5, max(0.0, p_unrec_upper))
 
     floor_rows = [r for r in profile.t_dec_table if r.d_clean <= d_eff]
     baseline_row = max(floor_rows, key=lambda r: r.d_clean)

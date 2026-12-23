@@ -72,6 +72,16 @@ class _PlannedOpStartEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class _ActiveOpReserve:
+    op_eps_suffix: float
+    error_cost: float
+    latency_cyc: int
+    downstream_suffix: float
+    elapsed_cyc: int
+    completed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _PathPlan:
     blocks: tuple[str, ...]
     ops: tuple[MlirOp, ...]
@@ -675,6 +685,13 @@ class _SimRuntime:
         self.planned_start_cycles: tuple[int, ...] = tuple(
             sum(op.latency_cyc for op in planned[:idx]) for idx in range(len(planned))
         )
+        self.unstarted_ops_by_comp: dict[int, int] = {}
+        for planned_op in planned:
+            self.unstarted_ops_by_comp[planned_op.component_id] = (
+                self.unstarted_ops_by_comp.get(planned_op.component_id, 0) + 1
+            )
+        self.active_op_reserves: dict[int, _ActiveOpReserve] = {}
+        self._hazard_debited_components_in_cycle: set[int] = set()
         self.total_cycles = 0
         self.truncated = False
 
@@ -818,6 +835,14 @@ class _SimRuntime:
         result = transition(state, stamped_event, self.context)
         self._record_transition(cycle, component_id, result)
         self.components[component_id] = result.state
+        if (
+            isinstance(stamped_event, VerdictOntimeEvent)
+            and previous_state in ("RUNNING", "DEGRADED", "FENCED")
+            and not result.queued_events
+            and not result.incidents
+            and result.state.state != "ABORTED"
+        ):
+            self._hazard_debited_components_in_cycle.add(component_id)
         queue = self.queues.setdefault(component_id, [])
         if result.queued_events:
             queue.extend(result.queued_events)
@@ -950,9 +975,27 @@ class _SimRuntime:
         state = self._ensure_component(op.component_id)
         if state.state == "ABORTED":
             return
+        remaining_ops = self.unstarted_ops_by_comp.get(op.component_id, 0)
+        if remaining_ops > 0:
+            self.unstarted_ops_by_comp[op.component_id] = remaining_ops - 1
+        # Any VerdictOntimeEvent earlier in the same cycle ran before this op started.
+        self._hazard_debited_components_in_cycle.discard(op.component_id)
+        downstream = max(
+            0.0,
+            op.eps_suffix - (float(op.latency_cyc) * self.resid_p_cyc + op.error_cost),
+        )
+        live_suffix = max(downstream, op.eps_suffix - op.error_cost)
+        self.active_op_reserves[op.component_id] = _ActiveOpReserve(
+            op_eps_suffix=op.eps_suffix,
+            error_cost=op.error_cost,
+            latency_cyc=op.latency_cyc,
+            downstream_suffix=downstream,
+            elapsed_cyc=0,
+            completed=op.latency_cyc <= 0,
+        )
         updated = state
-        if op.eps_suffix != updated.eps_suffix:
-            updated = replace(updated, eps_suffix=op.eps_suffix)
+        if live_suffix != updated.eps_suffix:
+            updated = replace(updated, eps_suffix=live_suffix)
         if op.error_cost > 0.0:
             new_eps = max(0.0, updated.eps_remaining - op.error_cost)
             updated = replace(updated, eps_remaining=new_eps)
@@ -963,6 +1006,43 @@ class _SimRuntime:
                 HeadroomExhaustedEvent(cycle=cycle, component_id=op.component_id),
             )
             return
+
+    def _advance_post_cycle_reserves(self) -> None:
+        # Decrement active-op suffix reserves in static r_cyc_resid units to match V6;
+        # if a defect/reroute transitions state.p_cyc above resid_template.p_cyc,
+        # runtime debits outpace decay and shrink headroom conservatively.
+        for comp_id, reserve in list(self.active_op_reserves.items()):
+            state = self.components[comp_id]
+            if state.state == "ABORTED":
+                continue
+            unstarted = self.unstarted_ops_by_comp.get(comp_id, 0)
+            if reserve.completed:
+                target = 0.0 if unstarted == 0 else reserve.downstream_suffix
+                if state.eps_suffix != target:
+                    self.components[comp_id] = replace(state, eps_suffix=target)
+                continue
+            if comp_id not in self._hazard_debited_components_in_cycle:
+                continue
+            new_elapsed = reserve.elapsed_cyc + 1
+            completed = new_elapsed >= reserve.latency_cyc
+            if completed and unstarted == 0:
+                live_suffix = 0.0
+            elif completed:
+                live_suffix = reserve.downstream_suffix
+            else:
+                live_suffix = max(
+                    reserve.downstream_suffix,
+                    reserve.op_eps_suffix
+                    - reserve.error_cost
+                    - float(new_elapsed) * self.resid_p_cyc,
+                )
+            self.active_op_reserves[comp_id] = replace(
+                reserve,
+                elapsed_cyc=new_elapsed,
+                completed=completed,
+            )
+            if state.eps_suffix != live_suffix:
+                self.components[comp_id] = replace(state, eps_suffix=live_suffix)
 
     def _apply_op_start(self, cycle: int, op: _PlannedOp) -> None:
         state = self._ensure_component(op.component_id)
@@ -1032,6 +1112,7 @@ class _SimRuntime:
         cycle = 0
         finished = False
         while cycle < limit:
+            self._hazard_debited_components_in_cycle.clear()
             op_cursor = self._schedule_cycle_cycle(cycle, op_cursor)
             self._schedule_auto_events(cycle)
             self._dispatch_next_pending_epoch(cycle)
@@ -1048,6 +1129,7 @@ class _SimRuntime:
                 if self.scheduler.peek_cycle() == cycle:
                     continue
                 break
+            self._advance_post_cycle_reserves()
             self.total_cycles = cycle + 1
             all_aborted = all(state.state == "ABORTED" for state in self.components.values())
             has_unresolved = any(
