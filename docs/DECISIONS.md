@@ -142,3 +142,47 @@ All decisions below are **LOCKED** for `ltc` v1.0. Coding agents must treat thes
      - When `n_tail >= 100` (and for empirical hardware calibration with `n_burst >= 100`), set `d_eps_drop = min(0.5, wilson_ucb(k_tail_fail, n_tail))` (`z = 1.959963984540054`), a conservative Wilson 95% upper confidence bound on observed shot-level tail-conditioned failure risk, which dominates the single-burst per-round excess under the single-round mod-2 model (`E_burst >= p_burst >= p_burst - p_clean` for `p_burst <= 0.5`) and preserves monotonicity under compound multi-burst debits.
   3. **Fail-closed `< 100` tail fallback policy:** When `n_tail < 100`, set `d_eps_drop = min(0.5, wilson_ucb(k_raw_fail, shots))` with `used_tail_fallback = True` retained in `TemplateSynthesisStats`. At `alpha_cut = 1e-5` and `rounds = 30`, reaching `n_tail >= 100` (~`2.9e-4` tail probability per shot) requires roughly `~3.5e5` shots; routine `10k–50k`-shot synthetic `qt-ltc synth-lut` runs invoke this fail-closed ceiling (`~0.5`) by design until higher shot budgets or empirical hardware traces supply `n_tail >= 100`.
 - **Rationale:** Matches physical Z/X observable parity accumulation over `rounds` QEC cycles, eliminates unphysical `1 / rounds` under-debiting on per-trigger `d_eps_drop`, preserves continuity and fail-closed safety at complete parity randomization (`p = 0.5`), and keeps low-tail-count synthetic runs explicitly sound.
+
+---
+
+## ADR-017 — Dynamic Drain Horizon and Live-Component Idle-Window Semantics (Locked 2026-12-23)
+
+- **Status:** Locked (amends runtime scheduler behavior; no change to `ADR-015`/`ADR-016`, static verifier formulas, or witness schemas).
+- **Related Specs & Code:** `docs/SPEC_LTC_V1.md` (`:90-92`, `:111`, `:162`), `docs/ROADMAP.md` (`:124-127`), `src/qt_ltc/sim/simulator.py`, `src/qt_ltc/sim/types.py`, `tests/unit/test_v011_live_suffix.py`.
+
+### Context
+
+Two pre-existing `SimScheduler` / `_SimRuntime` limitations surfaced during Track 1 verification (`docs/ROADMAP.md:124-127`):
+
+1. **Global planned-horizon truncation:** `_schedule_auto_events` stops emitting `VerdictOntimeEvent` at `cycle < planned_end_cycle` and `run()` declares completion at `cycle + 1 >= nominal_horizon`. A queued operation delayed by `FENCED`, `REROUTING`, or `RESETTING` stalls past `planned_end_cycle` stops receiving auto verdict events and can exit with verdict `PASS` while holding nonzero trailing `eps_suffix` (incomplete work).
+2. **Unbounded pre-start and post-retirement idle debits:** `_schedule_auto_events` emits auto `VerdictOntimeEvent` debits for every component in `RUNNING`, `DEGRADED`, or `FENCED` across the entire global horizon (`cycle < planned_end_cycle`), charging cycle hazard before a component's first op starts and after its last op completes.
+
+At the same time, `docs/SPEC_LTC_V1.md:111` and `:162` explicitly specify that `VERDICT_ONTIME` is a single debit covering both active and idle QEC cycles (defining idle stash headroom at `:90-92` as `floor((eps_remaining - eps_suffix) / sum p_cyc)`). Stopping idle debits during inter-op gaps would contradict that normative model and erase barrier/wait-cycle overhead on compiled FTQC workloads.
+
+### Decision
+
+1. **Dynamic Drain Horizon With Deterministic Fail-Closed Cap**
+   - `planned_end_cycle` remains the nominal schedule baseline (sum of planned op latencies).
+   - While any non-`ABORTED` component still has outstanding work—defined as unstarted planned ops, queued ops/events, or an active op reserve with `completed == False`—`_SimRuntime` continues advancing cycles and emitting auto `VerdictOntimeEvent` ticks for live, non-`ABORTED` components.
+   - Once every non-`ABORTED` component has zero unstarted ops, zero queued ops, and no incomplete active op, the run terminates cleanly without spinning forward to consume stress events scheduled after all program work has retired.
+   - **Hard cap:** If an explicit `max_cycles` argument is provided, it is the absolute cycle cap. Otherwise `_SimRuntime` computes a deterministic finite upper bound from `planned_end_cycle`, latest scheduled stress/external event cycle, remaining planned/queued op latencies, and epoch/window/recovery margin (no wall-clock or nondeterministic inputs).
+   - **Fail-closed exhaustion:** Reaching the hard cap while any non-`ABORTED` component still has outstanding work never returns `PASS`. The run terminates with `truncated = True` and verdict `FAIL`, recording structured audit metadata identifying horizon-cap exhaustion (`HORIZON_CAP_EXCEEDED`) and the incomplete component counts/remaining suffix.
+
+2. **Live-Component Idle-Window Debit**
+   - A component's **live allocation window** begins when its first planned operation actually executes in `_execute_op_start` (including when drained from a queue—not at cycle `0` and not while waiting in a queue before its first op starts).
+   - While live and not `ABORTED`, the component receives auto `VerdictOntimeEvent` debits in states `RUNNING`, `DEGRADED`, and `FENCED`—covering both active execution cycles and idle QEC wait cycles between ops or inside `FENCED` stalls, consistent with `docs/SPEC_LTC_V1.md:111,162`.
+   - **Zero-latency boundaries:** If a component's first op has `latency_cyc == 0` and additional planned or queued ops follow, the component enters the live window and remains live through the gap until its last planned op completes. If a component's only planned op has `latency_cyc == 0`, it enters and retires in the same step with zero subsequent idle auto debits. A component with zero planned ops never enters the live window and incurs no auto debits.
+   - **Retirement / abort boundary:** Once a component's last planned op completes (zero unstarted, zero queued, active op `completed == True`) or the component transitions to `ABORTED`, it exits the live window permanently and receives no further auto `VerdictOntimeEvent` debits.
+   - **Pause states unchanged:** Existing `REROUTING` and `RESETTING` behavior is preserved (`_schedule_auto_events` does not emit auto ontime debits during those states, live reserve `elapsed_cyc` does not decay, and `_handle_reroute_complete` continues charging `eps_reroute_hazard` on completion).
+   - **Idle budget consumption consequence:** Nominal inter-op idle gaps are not included in static `V6` `eps_suffix` (`checks_static.py:1870-1936`); live idle cycles therefore consume runtime `eps_slack` and abort deterministically via `HEADROOM_EXHAUSTED` if `eps_remaining - eps_suffix` is exhausted.
+
+3. **Explicit Scope Boundary — Cross-Component Budgeting Deferred to `ADR-018`**
+   - `ADR-017` does **not** alter `checks_static.py`, witness/QIR schemas, `lut_synth.py`, or `ComponentState.eps_remaining = eps_max` initialization.
+   - Reconciling the static verifier's single module-global `eps_max` and global backward DAG `eps_suffix` with the simulator's independent per-component `eps_remaining` pools is explicitly deferred to **ADR-018** (which depends on `ADR-017`'s horizon and liveness guarantees).
+   - Until `ADR-018` lands, multi-component simulations validate scheduler lifecycle, queuing, and liveness invariants only; authoritative program-level error-budget bounds remain scoped to single-component modules.
+
+### Consequences
+
+- Queued operations delayed past `planned_end_cycle` drain to completion when headroom suffices, ending with `eps_suffix == 0.0`, or abort/fail closed via `HEADROOM_EXHAUSTED` / `HORIZON_CAP_EXCEEDED` instead of silently returning `PASS`.
+- Multi-component schedules no longer over-debit unstarted or already-retired components, while faithfully charging live components during inter-op and `FENCED` waits.
+- `tests/unit/test_v011_live_suffix.py:507-562` (which pinned the old pre-start debit and horizon-truncation `PASS` behaviors) is updated to assert the `ADR-017` lifecycle rules.

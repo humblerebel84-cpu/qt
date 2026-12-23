@@ -340,6 +340,8 @@ class SimulationResult:
     live_buffer_slots: tuple[BufferSlot, ...] = ()
     witness_verified: bool = False
     qir_verified: bool = False
+    truncated: bool = False
+    horizon_cap_exceeded: dict[str, JsonValue] | None = None
 
     def final_component_state(self, component_id: int) -> ComponentStateName:
         for comp in self.final_component_states:

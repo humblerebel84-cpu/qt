@@ -691,9 +691,13 @@ class _SimRuntime:
                 self.unstarted_ops_by_comp.get(planned_op.component_id, 0) + 1
             )
         self.active_op_reserves: dict[int, _ActiveOpReserve] = {}
+        self.started_components: set[int] = set()
+        self.live_components: set[int] = set()
+        self.retired_components: set[int] = set()
         self._hazard_debited_components_in_cycle: set[int] = set()
         self.total_cycles = 0
         self.truncated = False
+        self.horizon_cap_exceeded: dict[str, JsonValue] | None = None
 
     def _initial_component(self, component_id: int) -> ComponentState:
         template = self.resid_template
@@ -876,6 +880,7 @@ class _SimRuntime:
             self.fence.request_epoch(cycle, stamped_event.open_windows)
             self.fence_owner = component_id
             self.fence_active_epoch_id = stamped_event.epoch_id
+        self._sync_component_lifecycle(component_id)
         return previous_state != "ABORTED" and not bool(result.queued_events)
 
     def _handle_component_event(self, cycle: int, event: SimEvent) -> None:
@@ -971,10 +976,76 @@ class _SimRuntime:
                 raise
             self.buffer.active_merges.clear()
 
+    def _sync_component_lifecycle(self, component_id: int) -> None:
+        state = self.components[component_id]
+        if state.state == "ABORTED":
+            self.live_components.discard(component_id)
+            self.retired_components.add(component_id)
+            return
+        if component_id not in self.started_components:
+            return
+        unstarted = self.unstarted_ops_by_comp.get(component_id, 0)
+        queued = bool(self.queues.get(component_id))
+        reserve = self.active_op_reserves.get(component_id)
+        active_incomplete = reserve is not None and not reserve.completed
+        if unstarted == 0 and not queued and not active_incomplete:
+            self.live_components.discard(component_id)
+            self.retired_components.add(component_id)
+            if state.eps_suffix != 0.0:
+                self.components[component_id] = replace(state, eps_suffix=0.0)
+        elif component_id not in self.retired_components:
+            self.live_components.add(component_id)
+
+    def _has_outstanding_work(self) -> bool:
+        for cid, state in self.components.items():
+            if state.state == "ABORTED":
+                continue
+            if self.unstarted_ops_by_comp.get(cid, 0) > 0:
+                return True
+            if self.queues.get(cid):
+                return True
+            reserve = self.active_op_reserves.get(cid)
+            if reserve is not None and not reserve.completed:
+                return True
+        return False
+
+    def _collect_horizon_cap_metadata(self, limit: int) -> dict[str, JsonValue]:
+        incomplete_list: list[JsonValue] = []
+        for cid in sorted(self.components):
+            state = self.components[cid]
+            if state.state == "ABORTED":
+                continue
+            unstarted = self.unstarted_ops_by_comp.get(cid, 0)
+            queued = len(self.queues.get(cid, ()))
+            reserve = self.active_op_reserves.get(cid)
+            active_incomplete = reserve is not None and not reserve.completed
+            unresolved = state.state in ("REROUTING", "RESETTING", "FENCED")
+            if unstarted > 0 or queued > 0 or active_incomplete or unresolved:
+                incomplete_list.append(
+                    {
+                        "component_id": cid,
+                        "state": state.state,
+                        "unstarted_ops": unstarted,
+                        "queued_items": queued,
+                        "active_op_incomplete": active_incomplete,
+                        "eps_suffix": state.eps_suffix,
+                    }
+                )
+        return {
+            "code": "HORIZON_CAP_EXCEEDED",
+            "limit": limit,
+            "total_cycles": self.total_cycles,
+            "planned_end_cycle": self.planned_end_cycle,
+            "incomplete_components": incomplete_list,
+        }
+
     def _execute_op_start(self, cycle: int, op: _PlannedOp) -> None:
         state = self._ensure_component(op.component_id)
         if state.state == "ABORTED":
+            self._sync_component_lifecycle(op.component_id)
             return
+        if op.component_id not in self.retired_components:
+            self.started_components.add(op.component_id)
         remaining_ops = self.unstarted_ops_by_comp.get(op.component_id, 0)
         if remaining_ops > 0:
             self.unstarted_ops_by_comp[op.component_id] = remaining_ops - 1
@@ -1006,6 +1077,7 @@ class _SimRuntime:
                 HeadroomExhaustedEvent(cycle=cycle, component_id=op.component_id),
             )
             return
+        self._sync_component_lifecycle(op.component_id)
 
     def _advance_post_cycle_reserves(self) -> None:
         # Decrement active-op suffix reserves in static r_cyc_resid units to match V6;
@@ -1014,12 +1086,14 @@ class _SimRuntime:
         for comp_id, reserve in list(self.active_op_reserves.items()):
             state = self.components[comp_id]
             if state.state == "ABORTED":
+                self._sync_component_lifecycle(comp_id)
                 continue
             unstarted = self.unstarted_ops_by_comp.get(comp_id, 0)
             if reserve.completed:
                 target = 0.0 if unstarted == 0 else reserve.downstream_suffix
                 if state.eps_suffix != target:
                     self.components[comp_id] = replace(state, eps_suffix=target)
+                self._sync_component_lifecycle(comp_id)
                 continue
             if comp_id not in self._hazard_debited_components_in_cycle:
                 continue
@@ -1043,6 +1117,7 @@ class _SimRuntime:
             )
             if state.eps_suffix != live_suffix:
                 self.components[comp_id] = replace(state, eps_suffix=live_suffix)
+            self._sync_component_lifecycle(comp_id)
 
     def _apply_op_start(self, cycle: int, op: _PlannedOp) -> None:
         state = self._ensure_component(op.component_id)
@@ -1070,19 +1145,18 @@ class _SimRuntime:
         return op_cursor
 
     def _schedule_auto_events(self, cycle: int) -> None:
-        if cycle < self.planned_end_cycle:
-            for comp_id in sorted(self.components):
-                state = self.components[comp_id]
-                if state.state in ("RUNNING", "DEGRADED", "FENCED"):
-                    self.scheduler.schedule_event(
-                        cycle,
-                        VerdictOntimeEvent(
-                            cycle=cycle,
-                            component_id=comp_id,
-                            delta=state.delta,
-                            w=0,
-                        ),
-                    )
+        for comp_id in sorted(self.live_components):
+            state = self.components[comp_id]
+            if state.state in ("RUNNING", "DEGRADED", "FENCED"):
+                self.scheduler.schedule_event(
+                    cycle,
+                    VerdictOntimeEvent(
+                        cycle=cycle,
+                        component_id=comp_id,
+                        delta=state.delta,
+                        w=0,
+                    ),
+                )
         all_aborted = all(state.state == "ABORTED" for state in self.components.values())
         if not all_aborted and any(
             slot.state in ("HERALDED_DIRECT", "HERALDED_DISTILL")
@@ -1094,6 +1168,8 @@ class _SimRuntime:
         self,
         stress_events: tuple[ScheduledStressEvent, ...],
         max_cycles: int | None,
+        *,
+        min_replay_cycles: int | None = None,
     ) -> None:
         for stress_item in stress_events:
             self.scheduler.schedule_event(stress_item.cycle, stress_item.event)
@@ -1104,10 +1180,22 @@ class _SimRuntime:
         epoch_margin = max(1, epoch_requests) * (
             self.module.admitted.D_buf_cyc + self.module.admitted.admitted_d
         )
-        default_limit = max(self.planned_end_cycle, max_stress_cycle + 1, 1) + epoch_margin + 1024
+        merge_margin = sum(
+            max(0, item.event.seam_d)
+            for item in stress_events
+            if isinstance(item.event, CommitSeamEvent)
+        )
+        base_span = max(
+            self.planned_end_cycle,
+            max_stress_cycle + 1,
+            min_replay_cycles if min_replay_cycles is not None else 0,
+            1,
+        )
+        default_limit = base_span + self.planned_end_cycle + epoch_margin + merge_margin + 1024
         limit = default_limit if max_cycles is None else max_cycles
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("max_cycles must be a non-negative integer or None")
+        replay_floor = min_replay_cycles if min_replay_cycles is not None else 0
         op_cursor = 0
         cycle = 0
         finished = False
@@ -1130,59 +1218,83 @@ class _SimRuntime:
                     continue
                 break
             self._advance_post_cycle_reserves()
+            for comp_id in sorted(self.components):
+                self._sync_component_lifecycle(comp_id)
             self.total_cycles = cycle + 1
             all_aborted = all(state.state == "ABORTED" for state in self.components.values())
             has_unresolved = any(
                 state.state in ("REROUTING", "RESETTING", "FENCED")
                 for state in self.components.values()
             )
-            has_undrained = any(
-                bool(self.queues.get(cid)) and state.state != "ABORTED"
-                for cid, state in self.components.items()
-            )
-            nominal_horizon = max(self.planned_end_cycle, max_stress_cycle + 1)
-            quiescent_at_horizon = (
+            outstanding_work = self._has_outstanding_work()
+            quiescent_global = (
                 not self._is_fence_busy()
                 and not self.pending_epoch_requests
-                and len(self.scheduler) == 0
                 and len(self.buffer.active_merges) == 0
             )
+            replay_satisfied = self.total_cycles >= replay_floor or all_aborted
             if (
-                quiescent_at_horizon
+                quiescent_global
+                and not outstanding_work
                 and not has_unresolved
-                and not has_undrained
-                and (all_aborted or cycle + 1 >= nominal_horizon)
+                and (all_aborted or replay_satisfied)
             ):
                 finished = True
                 break
-            if (
-                quiescent_at_horizon
-                and (has_unresolved or has_undrained)
-                and (cycle + 1 >= nominal_horizon)
-            ):
-                self.truncated = True
-                break
             cycle += 1
-        if (
-            not self.truncated
-            and not finished
-            and (
-                len(self.scheduler) > 0
-                or self.total_cycles < self.planned_end_cycle
-                or self._is_fence_busy()
-                or bool(self.pending_epoch_requests)
-                or len(self.buffer.active_merges) > 0
-                or any(
-                    state.state in ("REROUTING", "RESETTING", "FENCED")
-                    for state in self.components.values()
-                )
-                or any(
-                    bool(self.queues.get(cid)) and state.state != "ABORTED"
-                    for cid, state in self.components.items()
-                )
+
+        has_remaining_unresolved = any(
+            state.state in ("REROUTING", "RESETTING", "FENCED")
+            for state in self.components.values()
+        )
+        still_outstanding = self._has_outstanding_work()
+        still_busy = (
+            still_outstanding
+            or has_remaining_unresolved
+            or self._is_fence_busy()
+            or bool(self.pending_epoch_requests)
+            or len(self.buffer.active_merges) > 0
+            or (
+                replay_floor > 0
+                and self.total_cycles < replay_floor
+                and not all(s.state == "ABORTED" for s in self.components.values())
             )
-        ):
+        )
+        if not finished and still_busy:
             self.truncated = True
+            cap_meta = self._collect_horizon_cap_metadata(limit)
+            self.horizon_cap_exceeded = cap_meta
+            incomplete = cap_meta["incomplete_components"]
+            if isinstance(incomplete, list) and incomplete:
+                for entry in incomplete:
+                    if isinstance(entry, dict):
+                        cid_val = (
+                            int(entry["component_id"])
+                            if isinstance(entry.get("component_id"), int)
+                            else 0
+                        )
+                        self.effects.append(
+                            SimEffectRecord(
+                                cycle=self.total_cycles,
+                                component_id=cid_val,
+                                effect=(
+                                    f"HORIZON_CAP_EXCEEDED:limit={limit},"
+                                    f"state={entry.get('state')},"
+                                    f"unstarted={entry.get('unstarted_ops')},"
+                                    f"queued={entry.get('queued_items')},"
+                                    f"active_incomplete={entry.get('active_op_incomplete')},"
+                                    f"eps_suffix={entry.get('eps_suffix')}"
+                                ),
+                            )
+                        )
+            else:
+                self.effects.append(
+                    SimEffectRecord(
+                        cycle=self.total_cycles,
+                        component_id=0,
+                        effect=f"HORIZON_CAP_EXCEEDED:limit={limit},total_cycles={self.total_cycles}",
+                    )
+                )
 
     def build_result(self, witness_map: Mapping[str, object]) -> SimulationResult:
         final_states = tuple(self.components[cid] for cid in sorted(self.components))
@@ -1241,6 +1353,8 @@ class _SimRuntime:
             live_buffer_slots=live_slots,
             witness_verified=self.witness_verified,
             qir_verified=self.qir_verified,
+            truncated=self.truncated,
+            horizon_cap_exceeded=self.horizon_cap_exceeded,
         )
 
 
@@ -1286,6 +1400,7 @@ def simulate(
     stress_events: Iterable[ScheduledStressEvent | tuple[int, SimEvent]] = (),
     config: SimConfig = _DEFAULT_SIM_CONFIG,
     max_cycles: int | None = None,
+    _replay_min_cycles: int | None = None,
 ) -> SimulationResult:
     """Run the Milestone 5a discrete-event runtime supervisor core."""
     if max_cycles is not None and (
@@ -1341,7 +1456,7 @@ def simulate(
         ),
         reserved_slot_ids=reserved_slot_ids,
     )
-    runtime.run(stress, max_cycles)
+    runtime.run(stress, max_cycles, min_replay_cycles=_replay_min_cycles)
     result = runtime.build_result(witness_map)
     schema_diag = validate_sim_audit_log_schema(result.to_audit_log())
     if schema_diag is not None:

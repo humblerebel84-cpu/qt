@@ -1626,7 +1626,7 @@ def test_m5a_audit3_findings_a_b_c_d_lifecycle_and_validation() -> None:
         parsed_mod,
         {},
         SimConfig(),
-        (),
+        (_PlannedOp("ltc.patch_rotate", 40, 0.0, 0.0, 0),),
         parsed_mod.admitted.admitted_d,
         "full_batch",
     )
@@ -1654,6 +1654,7 @@ def test_m5a_audit3_findings_a_b_c_d_lifecycle_and_validation() -> None:
         ),
         max_cycles=40,
     )
+    assert runtime.components[0].state == "ABORTED"
     assert runtime.executed_epochs_committed == 0
     assert not bool(runtime.fence.has_pending_commit)
     with pytest.raises(ValueError, match="No scheduled epoch commit"):

@@ -214,12 +214,12 @@ def test_m5b_audit_schema_clean_golden_20_seeded_stressed_and_fail_runs() -> Non
         assert len(gvs) >= 1
         assert any(gv["code"] == expected_code.value for gv in gvs)
 
-    # (d) Unresolved non-terminal states / undrained queues at horizon fail closed (Finding 1)
-    stuck_cases: list[tuple[str, int | None, int, list[tuple[int, SimEvent]]]] = [
+    # (d) Unresolved non-terminal states / undrained queues fail closed with HORIZON_CAP_EXCEEDED
+    stuck_cases: list[tuple[str, int | None, int | None, list[tuple[int, SimEvent]]]] = [
         (
             "REROUTING",
             None,
-            72,
+            None,
             [
                 (12, DefectEvent(cycle=12, component_id=0, delta_new=(1,), fault_class="data")),
                 (
@@ -237,7 +237,7 @@ def test_m5b_audit_schema_clean_golden_20_seeded_stressed_and_fail_runs() -> Non
         (
             "RESETTING",
             None,
-            72,
+            None,
             [
                 (
                     14,
@@ -276,7 +276,14 @@ def test_m5b_audit_schema_clean_golden_20_seeded_stressed_and_fail_runs() -> Non
         validator.validate(stuck_audit)
         assert validate_sim_audit_log_schema(stuck_audit) is None
         assert stuck_res.verdict == "FAIL"
+        assert stuck_res.truncated is True
+        assert stuck_res.horizon_cap_exceeded is not None
+        assert stuck_res.horizon_cap_exceeded["code"] == "HORIZON_CAP_EXCEEDED"
+        assert any(rec.effect.startswith("HORIZON_CAP_EXCEEDED:") for rec in stuck_res.effects)
         assert stuck_audit["verdict"] == "FAIL"
-        assert stuck_res.total_cycles == expected_cycles
+        if expected_cycles is not None:
+            assert stuck_res.total_cycles == expected_cycles
+        else:
+            assert stuck_res.total_cycles > 72
         assert stuck_res.guard_violations == ()
         assert stuck_res.final_component_states[0].state == expected_state
