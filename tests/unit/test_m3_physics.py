@@ -677,3 +677,45 @@ def test_adr016_mod2_per_cycle_hazard_and_per_trigger_d_eps_drop() -> None:
     expected_fb_drop = min(0.5, wilson_upper_bound(stat_fb.k_raw_fail, stat_fb.shots))
     assert res_fb.entries[0].d_eps_drop == pytest.approx(expected_fb_drop, abs=1e-15)
     assert 0.4 < res_fb.entries[0].d_eps_drop <= 0.5
+
+
+def test_adr016_d_eps_drop_clamps_to_half_when_wilson_exceeds_half() -> None:
+    """Explicitly exercise min(0.5, wilson_ucb(...)) clamping when raw Wilson UCB > 0.5."""
+    raw_prof = json.loads(PROFILE_JSON.read_text(encoding="utf-8"))
+    raw_prof["d"] = 5
+
+    # 1. Fallback branch (used_tail_fallback=True) with high p_phys pushes wilson_ucb > 0.5.
+    raw_prof["p_phys"] = 0.015
+    fb_prof = profile_from_mapping(raw_prof)
+    res_fb = synthesize_template_lut(
+        fb_prof,
+        templates=("clean",),
+        rounds=30,
+        shots=400,
+        alpha_cut=1e-5,
+        seed=0,
+    )
+    stat_fb = res_fb.stats[0]
+    assert stat_fb.n_tail < 100
+    assert stat_fb.used_tail_fallback is True
+    assert wilson_upper_bound(stat_fb.k_raw_fail, stat_fb.shots) > 0.5
+    assert res_fb.entries[0].d_eps_drop == 0.5
+    assert 0.0 < res_fb.entries[0].p_cyc <= 0.5
+
+    # 2. Tail branch (used_tail_fallback=False) with n_tail >= 100 and tail failure UCB > 0.5.
+    raw_prof["p_phys"] = 0.04
+    tail_prof = profile_from_mapping(raw_prof)
+    res_tail = synthesize_template_lut(
+        tail_prof,
+        templates=("clean",),
+        rounds=15,
+        shots=1000,
+        alpha_cut=0.25,
+        seed=0,
+    )
+    stat_tail = res_tail.stats[0]
+    assert stat_tail.n_tail >= 100
+    assert stat_tail.used_tail_fallback is False
+    assert wilson_upper_bound(stat_tail.k_tail_fail, stat_tail.n_tail) > 0.5
+    assert res_tail.entries[0].d_eps_drop == 0.5
+    assert 0.0 < res_tail.entries[0].p_cyc <= 0.5
