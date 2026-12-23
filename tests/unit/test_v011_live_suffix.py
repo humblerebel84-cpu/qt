@@ -541,6 +541,7 @@ def test_v011_d1_multicomponent_gap_and_fenced_queued_op_isolation() -> None:
     assert at_drain.final_component_states[0].eps_suffix == pytest.approx(4.0 * p_cyc, abs=1e-15)
 
     # Full run completes at planned_end_cycle=12 (op2 runs 1 cycle at cycle 11 -> eps_suffix == 3*p_cyc).
+    # Note: pins current planned_end_cycle horizon behavior; does not endorse incomplete-op PASS.
     fenced_run = simulate(
         mlir_text,
         wit_text,
@@ -560,3 +561,66 @@ def test_v011_d1_multicomponent_gap_and_fenced_queued_op_isolation() -> None:
     assert sum(
         compute_op_hazard(op, p_cyc) for op in mod.functions[0].body.blocks[0].ops[:-1]
     ) == pytest.approx(entry_suffix, abs=1e-15)
+
+
+def test_v011_d1_zero_latency_op_with_nonzero_error_cost() -> None:
+    """Zero-latency op with nonzero error_cost debits error_cost cleanly without double reservation."""
+    p_cyc = 1.0e-4
+    # Standalone latency=0 op: error_cost=0.002 debited on entry; completed immediately -> eps_suffix=0.0.
+    mlir_solo, wit_solo = _stamp_custom_program([(0, 0, 0.002)], p_cyc=p_cyc, eps_max=0.01)
+    solo_res = simulate(mlir_solo, wit_solo)
+    assert solo_res.verdict == "PASS"
+    assert solo_res.total_cycles == 1
+    assert solo_res.eps_remaining_final == pytest.approx(0.01 - 0.002, abs=1e-15)
+    assert solo_res.final_component_states[0].eps_suffix == 0.0
+
+    # Zero-latency op chained into a 5-cycle op: op0 debits 0.002 and hands off 5*p_cyc in cycle 0.
+    mlir_chain, wit_chain = _stamp_custom_program(
+        [(0, 0, 0.002), (0, 5, 0.0)],
+        p_cyc=p_cyc,
+        eps_max=0.01,
+    )
+    mid = simulate(mlir_chain, wit_chain, max_cycles=1)
+    assert mid.eps_remaining_final == pytest.approx(0.01 - 0.002 - p_cyc, abs=1e-15)
+    assert mid.final_component_states[0].eps_suffix == pytest.approx(4.0 * p_cyc, abs=1e-15)
+    full = simulate(mlir_chain, wit_chain)
+    assert full.verdict == "PASS"
+    assert full.eps_remaining_final == pytest.approx(0.01 - 0.002 - 5.0 * p_cyc, abs=1e-15)
+    assert full.final_component_states[0].eps_suffix == 0.0
+
+
+def test_v011_d1_active_op_spanning_fenced_into_commit_queue_drain() -> None:
+    """Active op completes while FENCED, holds downstream, queues next op, then drains at commit."""
+    p_cyc = 1.0e-4
+    # d=5 (admitted_d=5): op0 spans cycles 0..2, op1 planned at cycles 3..6.
+    # EpochRequestEvent at cycle 1 fences cid=0 across op0's end (cycle 2) and op1's planned start (3),
+    # then EpochCommitEvent commits at cycle 5 and drains queued op1.
+    mlir_text, wit_text = _stamp_custom_program(
+        [(0, 3, 0.0), (0, 4, 0.0)],
+        d=5,
+        p_cyc=p_cyc,
+        d_eps_drop=1.0e-3,
+        eps_max=0.05,
+        d_buf_cyc=10,
+    )
+    fence_ev: list[tuple[int, SimEvent]] = [
+        (1, EpochRequestEvent(cycle=1, component_id=0, epoch_id=1))
+    ]
+    during_fence = simulate(mlir_text, wit_text, stress_events=fence_ev, max_cycles=5)
+    assert during_fence.final_component_states[0].state == "FENCED"
+    assert during_fence.final_component_states[0].eps_suffix == pytest.approx(
+        4.0 * p_cyc, abs=1e-15
+    )
+
+    at_commit = simulate(mlir_text, wit_text, stress_events=fence_ev, max_cycles=6)
+    assert at_commit.final_component_states[0].state == "RUNNING"
+    assert at_commit.final_component_states[0].eps_suffix == pytest.approx(4.0 * p_cyc, abs=1e-15)
+    assert any(
+        eff.component_id == 0 and eff.effect == "OP_START_QUEUED" and eff.cycle == 3
+        for eff in at_commit.effects
+    )
+
+    full = simulate(mlir_text, wit_text, stress_events=fence_ev)
+    assert full.verdict == "PASS"
+    assert full.epochs_committed == 1
+    assert full.final_component_states[0].eps_suffix == pytest.approx(3.0 * p_cyc, abs=1e-15)
