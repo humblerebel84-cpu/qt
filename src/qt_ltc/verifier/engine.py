@@ -161,6 +161,21 @@ def validate_sim_audit_log_schema(
     )
 
 
+def validate_stress_trace_schema(
+    payload: Mapping[str, object],
+    *,
+    schema_path: Path | None = None,
+) -> tuple[Diagnostic, ...]:
+    """Validate a stress-trace dictionary against sim_stress_trace.schema.json."""
+    diag = _validate_with_schema(
+        payload,
+        schema_name="sim_stress_trace.schema.json",
+        explicit_path=schema_path,
+        root_loc="sim_stress_trace",
+    )
+    return () if diag is None else (diag,)
+
+
 def validate_qir_projection_schema(
     projection: Mapping[str, JsonValue],
     *,

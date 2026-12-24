@@ -1,0 +1,17 @@
+{
+  "schema_version": "ltc_stress_trace_v1",
+  "events": [
+    {
+      "event_type": "DefectEvent",
+      "cycle": 4,
+      "component_id": 1,
+      "delta_new": [1, 2, 3, 4],
+      "fault_class": "data",
+      "cluster_size": 4,
+      "slot_phase": null,
+      "slot_id": null,
+      "confined_to_ancilla": false,
+      "separable": false
+    }
+  ]
+}

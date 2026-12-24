@@ -1,0 +1,154 @@
+{
+  "admitted_mlir_sha256": "sha256:66c42e89ce12679a77e162740b3d8b50c0f5c68a05e9dbff0fae00718ca74c32",
+  "admitted_witness_file_sha256": "sha256:6e8adf033adde01e26494ff1db85cd17cf050cb18a2d7ef238e712a0df57b27c",
+  "witness_hash": "sha256:1747bca9b57d2907796878480261dbe9dfbf115f3a1847991b6d5a8359e13898",
+  "verified_ir_hash": "sha256:1fa845e0563d2c10696fac01fbc9b25114dc9d466b382e9bce58b566337261d0",
+  "verified_qir_hash": "sha256:cd0f89ebe287e3567f9c1dc2fe0762841782d25ad65fa692b55a4878d0dfd5da",
+  "qir_canonical_ll_hash": "sha256:cd0f89ebe287e3567f9c1dc2fe0762841782d25ad65fa692b55a4878d0dfd5da",
+  "qir_canonical_bc_hash": "sha256:cd0f89ebe287e3567f9c1dc2fe0762841782d25ad65fa692b55a4878d0dfd5da",
+  "selected_d": 9,
+  "selected_pool": 400,
+  "program_eps_suffix_entry": 0.000129594,
+  "eps_wc": 0.000329594,
+  "eps_slack": 0.000670406,
+  "T_prog_cyc": 99,
+  "traces": {
+    "trace_nominal_empty": {
+      "exit_code": 0,
+      "verdict": "PASS",
+      "total_cycles": 99,
+      "eps_remaining_final": 0.0008704060000000024,
+      "accumulated_hazards": 0.00012959399999999747,
+      "epochs_committed": 0,
+      "final_component_states": [
+        {
+          "component_id": 0,
+          "state": "RUNNING",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        },
+        {
+          "component_id": 1,
+          "state": "RUNNING",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        }
+      ]
+    },
+    "trace_epoch_fenced_drain": {
+      "exit_code": 0,
+      "verdict": "PASS",
+      "total_cycles": 118,
+      "eps_remaining_final": 0.0008376700000000023,
+      "accumulated_hazards": 0.0001623299999999976,
+      "epochs_committed": 3,
+      "final_component_states": [
+        {
+          "component_id": 0,
+          "state": "RUNNING",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        },
+        {
+          "component_id": 1,
+          "state": "RUNNING",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        }
+      ]
+    },
+    "trace_module_fatal_headroom": {
+      "exit_code": 0,
+      "verdict": "ABORTED",
+      "total_cycles": 19,
+      "eps_remaining_final": 0.000996906000000002,
+      "accumulated_hazards": 3.0939999999980166e-06,
+      "epochs_committed": 0,
+      "final_component_states": [
+        {
+          "component_id": 0,
+          "state": "ABORTED",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        },
+        {
+          "component_id": 1,
+          "state": "ABORTED",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        }
+      ]
+    },
+    "trace_module_fatal_defect": {
+      "exit_code": 0,
+      "verdict": "ABORTED",
+      "total_cycles": 5,
+      "eps_remaining_final": 0.0009982200000000006,
+      "accumulated_hazards": 1.779999999999478e-06,
+      "epochs_committed": 0,
+      "final_component_states": [
+        {
+          "component_id": 0,
+          "state": "ABORTED",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        },
+        {
+          "component_id": 1,
+          "state": "ABORTED",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        }
+      ]
+    },
+    "trace_truncated_max_cycles": {
+      "exit_code": 1,
+      "verdict": "FAIL",
+      "total_cycles": 20,
+      "eps_remaining_final": 0.000996620000000002,
+      "accumulated_hazards": 3.3799999999979123e-06,
+      "epochs_committed": 0,
+      "final_component_states": [
+        {
+          "component_id": 0,
+          "state": "RUNNING",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        },
+        {
+          "component_id": 1,
+          "state": "RUNNING",
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09
+        }
+      ],
+      "truncated": true,
+      "horizon_cap_exceeded": {
+        "reason": "HORIZON_CAP_EXCEEDED",
+        "limit": 20,
+        "total_cycles": 20,
+        "planned_end_cycle": 99,
+        "replay_floor": 0,
+        "trace_incomplete": false,
+        "incomplete_components": [
+          {
+            "component_id": 0,
+            "state": "RUNNING",
+            "unstarted_ops": 3,
+            "queued_items": 0,
+            "active_op_incomplete": true,
+            "eps_suffix": 0.000126214
+          },
+          {
+            "component_id": 1,
+            "state": "RUNNING",
+            "unstarted_ops": 3,
+            "queued_items": 0,
+            "active_op_incomplete": false,
+            "eps_suffix": 0.000126214
+          }
+        ]
+      }
+    }
+  }
+}

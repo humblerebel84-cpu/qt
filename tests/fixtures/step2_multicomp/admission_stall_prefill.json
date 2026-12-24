@@ -1,0 +1,8 @@
+{
+  "mode": "prefill",
+  "W_max_cyc": null,
+  "gamma_timeout": null,
+  "gamma_stall": null,
+  "plugin_id": "builtin.prefill_v1",
+  "contention_group": "link_0"
+}

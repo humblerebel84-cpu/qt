@@ -367,6 +367,14 @@ def _build_parser() -> _SafeArgumentParser:
         help="Optional HeavyTailLatencyModel JSON configuration",
     )
     sim_cmd.add_argument(
+        "--stress-events",
+        required=False,
+        type=Path,
+        default=None,
+        dest="stress_events",
+        help="Optional ltc_stress_trace_v1 JSON file of scheduled stress events",
+    )
+    sim_cmd.add_argument(
         "--shots",
         required=False,
         type=int,
@@ -1463,8 +1471,9 @@ def _emit_sim_error(exc: LtcError, *, as_json: bool) -> int:
 
 
 def _run_sim(args: argparse.Namespace) -> int:
+    from qt_ltc.cli.stress_trace import load_stress_trace_file
     from qt_ltc.sim.simulator import simulate
-    from qt_ltc.sim.types import SimConfig
+    from qt_ltc.sim.types import ScheduledStressEvent, SimConfig
     from qt_ltc.sim.zenodo_replay import (
         HeavyTailLatencyModel,
         load_b8_shots,
@@ -1479,6 +1488,7 @@ def _run_sim(args: argparse.Namespace) -> int:
     replay_path: Path | None = args.replay
     replay_meta_path: Path | None = args.replay_meta
     latency_model_path: Path | None = args.latency_model
+    stress_events_path: Path | None = args.stress_events
     shots_count: int = args.shots
     shot_offset: int = args.shot_offset
     branch_policy = cast(Any, args.branch_policy)
@@ -1494,6 +1504,7 @@ def _run_sim(args: argparse.Namespace) -> int:
             ("--replay", replay_path),
             ("--replay-meta", replay_meta_path),
             ("--latency-model", latency_model_path),
+            ("--stress-events", stress_events_path),
         ):
             if path is not None and not path.is_file():
                 raise LtcError.create(
@@ -1579,10 +1590,33 @@ def _run_sim(args: argparse.Namespace) -> int:
 
         sim_cfg = SimConfig(branch_policy=branch_policy, seed=seed)
 
+        scheduled_stress_events: tuple[ScheduledStressEvent, ...] = ()
+        if stress_events_path is not None:
+            try:
+                parsed_events = load_stress_trace_file(stress_events_path)
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ValueError,
+                TypeError,
+                OverflowError,
+            ) as exc:
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    f"Invalid --stress-events input {stress_events_path}: {exc}",
+                    location=str(stress_events_path),
+                ) from exc
+            scheduled_stress_events = tuple(
+                ScheduledStressEvent(cycle=ev.cycle, event=ev) for ev in parsed_events
+            )
+
         if replay_path is None:
             sim_result = simulate(
                 mlir_text,
                 witness_text,
+                stress_events=scheduled_stress_events,
                 config=sim_cfg,
                 max_cycles=max_cycles,
             )
@@ -1685,6 +1719,7 @@ def _run_sim(args: argparse.Namespace) -> int:
             config=sim_cfg,
             seed=seed,
             max_cycles=max_cycles,
+            base_stress_events=scheduled_stress_events,
         )
         summary_dict = replay_summary.to_dict()
         out_text = json.dumps(summary_dict, indent=2, ensure_ascii=False) + "\n"

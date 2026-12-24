@@ -1,0 +1,12 @@
+{
+  "eps_max": 0.001,
+  "alpha_cut": 1e-05,
+  "beta_fault": 0.0001,
+  "sweep_objective": "min_eps_wc",
+  "sweep_candidates": [
+    [7, 250],
+    [7, 400],
+    [9, 250],
+    [9, 400]
+  ]
+}

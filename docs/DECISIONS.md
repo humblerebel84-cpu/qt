@@ -270,3 +270,77 @@ Invariants guaranteed by construction:
 
 ### Scope & Deferral
 - Option B (partitioned per-component `eps_max[c]`, `active_patches[c]`, and multi-slot witness/QIR schemas) remains deferred to a future `ltc` v2.0 schema bump if multi-tenant spatially disjoint QPU scheduling is introduced.
+
+---
+
+## ADR-019 — Phase B Stress-Trace Transport (`ltc_stress_trace_v1`), Multi-Component Five-Op Fixture Contract, and Frontend Lowering Interface (Locked 2026-12-24)
+
+**Status:** Locked (Step 2 implements the stress-trace transport, CLI flag, and multi-component five-op fixture suite; Step 3 implements the frontend against this locked contract on a separate branch after Step 2 merges).
+**Related Specs & Code:** `docs/DECISIONS.md` (`ADR-017`, `ADR-018`), `src/qt_ltc/cli/main.py`, `src/qt_ltc/verifier/engine.py`, `src/qt_ltc/sim/types.py`, `src/qt_ltc/core/mlir_printer.py`, `schemas/sim_stress_trace.schema.json`.
+
+### Context
+
+With `ADR-017` (dynamic drain horizon and live-component idle-window semantics) and `ADR-018` (module-global shared runtime budget, program-wide suffix frontier, single physical-cycle `active_patches` debit, and module-fatal Tier-4 abort) merged on `main` (`a50e3da`), the runtime supervisor is ready for compiled multi-component FTQC workloads.
+
+Two contract gaps remain before building an OpenQASM 2 / PBC frontend:
+1. **No persisted stress-trace transport or CLI hook:** `qt-ltc sim` (`src/qt_ltc/cli/main.py`) supports standalone and `--replay` execution, but accepts no JSON stress-event input. Because feed-forward barriers (`FENCED` / `EpochRequestEvent` / `OpenWindow` / `EpochCommitEvent`) are driven by external stress streams rather than measurement outcomes inside the simulator, a schema-validated trace format and `--stress-events` CLI path are required for end-to-end toolchain execution.
+2. **Incomplete multi-component fixture coverage:** `tests/fixtures/valid/distributed_t_gadget_tail.mlir` covers all five LTC ops, `k_resid=1`, nonzero `error_cost`, and `full_batch` seams, but only for a single component (`component_id=0`) under `stall.mode="timeout"`. Multi-component, five-op, `prefill`-mode fixtures admitted from raw unstamped MLIR must be frozen first as the acceptance oracle for the frontend.
+
+### Decision
+
+#### 1. Stress-Trace JSON Schema (`ltc_stress_trace_v1`) & Layering
+- **Schema file:** `schemas/sim_stress_trace.schema.json` (JSON Schema Draft 2020-12, `additionalProperties: false`) defines a versioned top-level object:
+  - `schema_version`: constant `"ltc_stress_trace_v1"`,
+  - `events`: ordered array of strictly discriminated event records (`oneOf` keyed by `event_type`) covering all **14** stress-accepted `SimEvent` classes in `src/qt_ltc/sim/types.py`:
+    1. `VerdictOntimeEvent` (`cycle`, `component_id`, `delta`, `w`)
+    2. `VerdictLateEvent` (`cycle`, `component_id`, `delta`, `w`)
+    3. `DefectEvent` (`cycle`, `component_id`, `delta_new`, `fault_class` in `"ancilla"|"coupler"|"data"`, `cluster_size`, `slot_phase` nullable, `slot_id` nullable, `confined_to_ancilla`, `separable`)
+    4. `HeadroomExhaustedEvent` (`cycle`, `component_id`)
+    5. `EpochRequestEvent` (`cycle`, `component_id`, `epoch_id`, `open_windows`)
+    6. `EpochCommitEvent` (`cycle`, `component_id`, `epoch_id`, `tier2_debit`, `timed_out_windows`)
+    7. `ProfileMismatchEvent` (`cycle`, `component_id`, `faster`, `new_profile_hash`, `new_D_buf_cyc`, `oldest_open_window_depth`, `latency_regressed`)
+    8. `WaitTimeoutEvent` (`cycle`, `component_id`, `reason`, `confined`)
+    9. `RerouteCompleteEvent` (`cycle`, `component_id`)
+    10. `ResetCompleteEvent` (`cycle`, `component_id`)
+    11. `Tier1DiscardEvent` (`cycle`, `component_id`, `slot_id`, `phase` in `"ISOLATED"|"MERGE_COMMITTED"|"ENTANGLED"`)
+    12. `CommitSeamEvent` (`cycle`, `seam_d`, `component_id`)
+    13. `HeraldEvent` (`cycle`, `f0`, `slot_id` nullable) — global event, no `component_id`
+    14. `BufferTickEvent` (`cycle`) — global event, no `component_id`
+- **Nested & scalar constraints:**
+  - `OpenWindow` (`window_id`, `issued_depth`, `delta`, `w`, `d_eps_drop`, `additionalProperties: false`) is used for both `EpochRequestEvent.open_windows` and `EpochCommitEvent.timed_out_windows`.
+  - Each event record has exactly one canonical `cycle` field (integer `>= 0`; no duplicate outer/inner cycle wrapper).
+  - Non-negative integer bounds (`>= 0`) on `cycle`, `component_id`, `epoch_id`, `window_id`, `issued_depth`, `oldest_open_window_depth`; positive integer bounds (`>= 1`) on `seam_d`, `new_D_buf_cyc`, `cluster_size`; non-negative finite floats on `delta`, `delta_new`, `w`, `tier2_debit`, `d_eps_drop`, `f0`; booleans are strictly rejected for integer fields; non-finite JSON constants (`NaN`, `Infinity`, `-Infinity`) are rejected at parse time.
+  - Optional fields on `DefectEvent` (or any event with dataclass defaults) match the exact dataclass defaults in `src/qt_ltc/sim/types.py`.
+- **Module layering & `sim/` isolation:**
+  - `src/qt_ltc/sim/` remains pure stdlib with its exact file set intact (`tests/unit/test_m5a_sim_core.py:2798-2867`). No new files and no `jsonschema` imports are added inside `src/qt_ltc/sim/`.
+  - `src/qt_ltc/verifier/engine.py` adds `validate_stress_trace_schema(mapping)` using the existing `_validate_with_schema` (`Draft202012Validator`) helper and exports it from `qt_ltc.verifier` (zero `sim` imports in `verifier/engine.py`).
+  - `src/qt_ltc/cli/` owns JSON loading, non-finite constant rejection, `validate_stress_trace_schema()` enforcement, and deterministic conversion to typed `SimEvent` dataclasses. `_validate_stress_event()` / `_normalize_stress_events()` (`simulator.py:464-624`) and `_validate_stress_component_ids()` (`ADR-018`) remain the final semantic validation layer.
+
+#### 2. `qt-ltc sim --stress-events <json>` CLI Contract
+- Add optional `--stress-events <path>` to `qt-ltc sim` (`src/qt_ltc/cli/main.py`), included in file-existence checks alongside `--ir`, `--witness`, `--replay`, `--replay-meta`, and `--latency-model`.
+- Load, schema-validate, and convert `--stress-events` before branching:
+  - **Standalone mode (`--replay` omitted):** pass converted events as `stress_events=...` to `simulate(...)`. Preserve existing rejection of `--replay-meta`, non-default `--shots`, or non-zero `--shot-offset` without `--replay`.
+  - **Replay mode (`--replay` provided):** pass converted events as `base_stress_events=...` to `replay_zenodo_slice(...)`.
+- Missing files, malformed JSON, schema violations, and `ADR-018` undeclared `component_id` `ValueError`s fail closed with deterministic non-zero CLI exit codes via `_emit_io_error` (no partial audit output).
+
+#### 3. Step 2 Fixture Suite Contract (`feat/v020-step2-fixtures`)
+- Hand-authored, unstamped raw multi-component MLIR fixtures (zero external benchmark licensing dependencies) exercising patterns that Step 3 will emit:
+  - At least two declared `component_id`s (`0`, `1`) with interleaved ops across all five LTC ops (`ltc.code_convert`, `ltc.patch_rotate`, `ltc.remote_seam_merge`, `ltc.t_inject`, `ltc.cond_clifford`) and acyclic CFG terminators.
+  - `k_resid = 1` (`resid_tmpl_id >= 1`, `d_eff < d`), nonzero `error_cost` on `t_inject` and `remote_seam_merge`, `full_batch` seam batches (`batch_size >= seam_d * (2 * seam_d - 1)`), and `stall.mode = "prefill"` satisfying `V9` (`admitted_pool >= K * B(d_s)` and `last_merge_cyc + last_merge_seam_d <= T_expire_cyc`).
+  - Explicit end-to-end raw-admission proof: round-tripping an unstamped multi-component five-op module through `parse_mlir` -> `canonicalize_mlir(..., blank_witness_hash=True)` -> `qt-ltc admit` -> `qt-ltc verify` -> `qir-canonical` (`.ll`/`.bc` hash parity) -> `qt-ltc sim --stress-events`.
+  - Paired static `ltc_stress_trace_v1` JSON traces covering: nominal multi-component pass (shared pool sync, single physical-cycle `max(p_cyc)` owner, `eps_suffix == 0.0`), overlapping `EpochRequestEvent`/`OpenWindow`/`EpochCommitEvent` + `FENCED` queued-op drain past `planned_end_cycle`, module-fatal Tier-4 abort (`HEADROOM_EXHAUSTED` and `DEFECT_OUT_OF_ENVELOPE`), and explicit `--max-cycles` truncation (`HORIZON_CAP_EXCEEDED`).
+  - Static frozen golden expectations stored on disk (never derived at test runtime from the functions under test), paired with negative mutations asserting exact `V1`–`V10c`, stress-schema, and CLI undeclared-component failure codes.
+
+#### 4. Step 3 Frontend Interface Contract (`feat/v020-step3-frontend`, Deferred Until Step 2 Merges)
+- **Location & isolation:** Implemented outside `src/qt_ltc/sim/` (e.g., `src/qt_ltc/frontend/`) using Python stdlib only (no new third-party dependencies without an ADR).
+- **Inputs:**
+  1. Primary: `pbc_circuit_v1` JSON (unrolled layered Pauli-Based Computation / Clifford+T schedule with explicit `component_id` assignments, seam/factory annotations, and measurement feed-forward barriers).
+  2. Wrapper: Constrained OpenQASM 2 Clifford+T subset parsed by a dedicated recursive-descent lexer/parser (never regex-based IR parsing), failing closed on unsupported gates or cyclic control flow and lowering deterministically to `pbc_circuit_v1`.
+  3. Hardware mapping config (`hardware_map_v1` JSON): reuses catalog/budget/policy/stall structures with explicit unit-suffixed parameters (`d`, `active_patches`, per-op `latency_cyc`, per-op `error_cost`, `D_buf_cyc`, `eps_max`, `k_resid`, template LUT reference) and a mandatory provenance tag (`willow_calibrated` vs. `synthetic`).
+- **Emission:** Constructs typed `MlirModule` AST nodes and emits unstamped raw LTC MLIR strictly via `canonicalize_mlir(module, blank_witness_hash=True)` (`src/qt_ltc/core/mlir_printer.py:371`) over the closed five-op set (`full_batch` seams, acyclic CFG), paired with a schema-valid `ltc_stress_trace_v1` JSON trace.
+- **Initial benchmarks:** Small unrolled `QFT`, `ripple-carry adder`, and `Trotterized Ising` circuits verified end-to-end through `frontend -> admit -> verify -> qir-canonical -> sim --stress-events`.
+
+### Consequences
+
+- Step 2 establishes a machine-checked JSON stress-trace transport, CLI execution path, and frozen multi-component five-op golden suite before any frontend parser code is written.
+- `src/qt_ltc/sim/` stays pure stdlib and unchanged in file layout, and `ltc` v1.0 verifier/witness/QIR wire formats remain backward-compatible.

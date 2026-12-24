@@ -1,0 +1,117 @@
+{
+  "schema_version": "ltc_stress_trace_v1",
+  "events": [
+    {
+      "event_type": "VerdictOntimeEvent",
+      "cycle": 1,
+      "component_id": 0,
+      "delta": [1, 0],
+      "w": 2
+    },
+    {
+      "event_type": "VerdictLateEvent",
+      "cycle": 2,
+      "component_id": 1,
+      "delta": [2, 1],
+      "w": 4
+    },
+    {
+      "event_type": "DefectEvent",
+      "cycle": 3,
+      "component_id": 0,
+      "delta_new": [1],
+      "fault_class": "ancilla",
+      "cluster_size": 1,
+      "slot_phase": "ISOLATED",
+      "slot_id": 7,
+      "confined_to_ancilla": true,
+      "separable": true
+    },
+    {
+      "event_type": "HeadroomExhaustedEvent",
+      "cycle": 4,
+      "component_id": 1
+    },
+    {
+      "event_type": "EpochRequestEvent",
+      "cycle": 5,
+      "component_id": 0,
+      "epoch_id": 10,
+      "open_windows": [
+        {
+          "window_id": 1,
+          "issued_depth": 2,
+          "delta": [1],
+          "w": 3,
+          "d_eps_drop": 1e-05
+        }
+      ]
+    },
+    {
+      "event_type": "EpochCommitEvent",
+      "cycle": 9,
+      "component_id": 0,
+      "epoch_id": 10,
+      "tier2_debit": 2e-05,
+      "timed_out_windows": [
+        {
+          "window_id": 1,
+          "issued_depth": 2,
+          "delta": [1],
+          "w": 3,
+          "d_eps_drop": 1e-05
+        }
+      ]
+    },
+    {
+      "event_type": "ProfileMismatchEvent",
+      "cycle": 10,
+      "component_id": 1,
+      "faster": false,
+      "new_profile_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+      "new_D_buf_cyc": 16,
+      "oldest_open_window_depth": 2,
+      "latency_regressed": false
+    },
+    {
+      "event_type": "WaitTimeoutEvent",
+      "cycle": 11,
+      "component_id": 1,
+      "reason": "link_stall",
+      "confined": true
+    },
+    {
+      "event_type": "RerouteCompleteEvent",
+      "cycle": 12,
+      "component_id": 0
+    },
+    {
+      "event_type": "ResetCompleteEvent",
+      "cycle": 13,
+      "component_id": 1
+    },
+    {
+      "event_type": "Tier1DiscardEvent",
+      "cycle": 14,
+      "component_id": 0,
+      "slot_id": 7,
+      "phase": "MERGE_COMMITTED"
+    },
+    {
+      "event_type": "CommitSeamEvent",
+      "cycle": 15,
+      "seam_d": 9,
+      "component_id": 1
+    },
+    {
+      "event_type": "HeraldEvent",
+      "cycle": 16,
+      "f0": 0.94,
+      "slot_id": 7
+    },
+    {
+      "event_type": "BufferTickEvent",
+      "cycle": 17
+    }
+  ]
+}

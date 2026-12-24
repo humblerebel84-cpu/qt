@@ -1,0 +1,491 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qt-ltc.invalid/schemas/sim_stress_trace.schema.json",
+  "title": "qt-ltc Stress Trace Schema (ltc_stress_trace_v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "events"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "ltc_stress_trace_v1"
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/stressEvent"
+      }
+    }
+  },
+  "$defs": {
+    "nonnegInt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "posInt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "nonnegFloat": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "nonnegIntArray": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nonnegInt"
+      }
+    },
+    "slotPhase": {
+      "type": "string",
+      "enum": [
+        "ISOLATED",
+        "MERGE_COMMITTED",
+        "ENTANGLED"
+      ]
+    },
+    "openWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "issued_depth",
+        "delta",
+        "w",
+        "d_eps_drop"
+      ],
+      "properties": {
+        "window_id": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "issued_depth": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "delta": {
+          "$ref": "#/$defs/nonnegIntArray"
+        },
+        "w": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "d_eps_drop": {
+          "$ref": "#/$defs/nonnegFloat"
+        }
+      }
+    },
+    "stressEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id",
+            "delta",
+            "w"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "VerdictOntimeEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "delta": {
+              "$ref": "#/$defs/nonnegIntArray"
+            },
+            "w": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id",
+            "delta",
+            "w"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "VerdictLateEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "delta": {
+              "$ref": "#/$defs/nonnegIntArray"
+            },
+            "w": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id",
+            "delta_new",
+            "fault_class"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "DefectEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "delta_new": {
+              "$ref": "#/$defs/nonnegIntArray"
+            },
+            "fault_class": {
+              "type": "string",
+              "enum": [
+                "ancilla",
+                "coupler",
+                "data"
+              ]
+            },
+            "cluster_size": {
+              "$ref": "#/$defs/posInt"
+            },
+            "slot_phase": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/slotPhase"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "slot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/nonnegInt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "confined_to_ancilla": {
+              "type": "boolean"
+            },
+            "separable": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "HeadroomExhaustedEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id",
+            "open_windows"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "EpochRequestEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "epoch_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "open_windows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/openWindow"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id",
+            "tier2_debit",
+            "timed_out_windows"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "EpochCommitEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "epoch_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "tier2_debit": {
+              "$ref": "#/$defs/nonnegFloat"
+            },
+            "timed_out_windows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/openWindow"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id",
+            "faster",
+            "new_profile_hash",
+            "new_D_buf_cyc"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "ProfileMismatchEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "faster": {
+              "type": "boolean"
+            },
+            "new_profile_hash": {
+              "type": "string",
+              "minLength": 1
+            },
+            "new_D_buf_cyc": {
+              "$ref": "#/$defs/posInt"
+            },
+            "oldest_open_window_depth": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "latency_regressed": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id",
+            "reason",
+            "confined"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "WaitTimeoutEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "confined": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "RerouteCompleteEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "ResetCompleteEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "component_id",
+            "slot_id",
+            "phase"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "Tier1DiscardEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "slot_id": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "phase": {
+              "$ref": "#/$defs/slotPhase"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "seam_d"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "CommitSeamEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "seam_d": {
+              "$ref": "#/$defs/posInt"
+            },
+            "component_id": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle",
+            "f0"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "HeraldEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "f0": {
+              "$ref": "#/$defs/nonnegFloat"
+            },
+            "slot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/nonnegInt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "event_type",
+            "cycle"
+          ],
+          "properties": {
+            "event_type": {
+              "const": "BufferTickEvent"
+            },
+            "cycle": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
