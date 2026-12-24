@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
+from jsonschema import Draft202012Validator, ValidationError
 
 from qt_ltc.admission.witness import assemble_and_stamp_artifacts
 from qt_ltc.core.jcs_hash import JsonValue, canonicalize_jcs, sha256_jcs
@@ -34,11 +35,13 @@ from qt_ltc.sim import (
     simulate,
 )
 from qt_ltc.sim.simulator import _PlannedOp, _SimRuntime
+from qt_ltc.verifier import validate_sim_audit_log_schema
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VALID_DIR = REPO_ROOT / "tests" / "fixtures" / "valid"
 GOLDEN_MLIR = VALID_DIR / "distributed_t_gadget_tail.mlir"
 GOLDEN_WITNESS = VALID_DIR / "distributed_t_gadget_tail.witness.json"
+AUDIT_SCHEMA_PATH = REPO_ROOT / "schemas" / "sim_audit_log.schema.json"
 
 
 def _golden_module() -> MlirModule:
@@ -311,7 +314,7 @@ def test_adr017_fail_closed_horizon_cap_explicit_and_default() -> None:
     assert explicit_cap.truncated is True
     assert explicit_cap.total_cycles == 6
     assert explicit_cap.horizon_cap_exceeded is not None
-    assert explicit_cap.horizon_cap_exceeded["code"] == "HORIZON_CAP_EXCEEDED"
+    assert explicit_cap.horizon_cap_exceeded["reason"] == "HORIZON_CAP_EXCEEDED"
     assert explicit_cap.horizon_cap_exceeded["limit"] == 6
     incomplete_exp = cast(
         list[dict[str, Any]], explicit_cap.horizon_cap_exceeded["incomplete_components"]
@@ -334,7 +337,7 @@ def test_adr017_fail_closed_horizon_cap_explicit_and_default() -> None:
     assert default_cap.truncated is True
     assert default_cap.total_cycles > 9
     assert default_cap.horizon_cap_exceeded is not None
-    assert default_cap.horizon_cap_exceeded["code"] == "HORIZON_CAP_EXCEEDED"
+    assert default_cap.horizon_cap_exceeded["reason"] == "HORIZON_CAP_EXCEEDED"
     incomplete_def = cast(
         list[dict[str, Any]], default_cap.horizon_cap_exceeded["incomplete_components"]
     )
@@ -549,3 +552,94 @@ def test_adr017_multicomponent_fenced_drain_and_cap_exceeded_determinism() -> No
     assert c1.verdict == c2.verdict == "FAIL"
     assert c1.horizon_cap_exceeded == c2.horizon_cap_exceeded
     assert sha256_jcs(c1.to_audit_log()) == sha256_jcs(c2.to_audit_log())
+
+
+def test_adr017_audit_log_schema_truncated_and_nontruncated() -> None:
+    """Non-truncated logs omit truncation fields; truncated logs emit schema-valid metadata."""
+    schema_obj = json.loads(AUDIT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(schema_obj)
+    validator = Draft202012Validator(schema_obj)
+
+    p_cyc = 1.0e-4
+    mlir_text, wit_text = _stamp_custom_program(
+        [(0, 4, 0.0), (0, 5, 0.0)],
+        d=5,
+        p_cyc=p_cyc,
+        eps_max=0.05,
+        d_buf_cyc=8,
+    )
+
+    # 1. Passing non-truncated run omits truncated and horizon_cap_exceeded cleanly.
+    ok_res = simulate(mlir_text, wit_text)
+    ok_log = ok_res.to_audit_log()
+    assert "truncated" not in ok_log
+    assert "horizon_cap_exceeded" not in ok_log
+    validator.validate(ok_log)
+    assert validate_sim_audit_log_schema(ok_log) is None
+
+    # 2. Explicit max_cycles truncation emits schema-valid truncated + horizon_cap_exceeded.
+    cap_res = simulate(mlir_text, wit_text, max_cycles=6)
+    cap_log = cap_res.to_audit_log()
+    assert cap_log["verdict"] == "FAIL"
+    assert cap_log["truncated"] is True
+    cap_meta = cast(dict[str, Any], cap_log["horizon_cap_exceeded"])
+    assert cap_meta["reason"] == "HORIZON_CAP_EXCEEDED"
+    assert cap_meta["limit"] == 6
+    assert cap_meta["total_cycles"] == 6
+    assert cap_meta["replay_floor"] == 0
+    assert cap_meta["trace_incomplete"] is False
+    assert len(cast(list[Any], cap_meta["incomplete_components"])) == 1
+    assert any(rec.effect.startswith("HORIZON_CAP_EXCEEDED:") for rec in cap_res.effects)
+    validator.validate(cap_log)
+    assert validate_sim_audit_log_schema(cap_log) is None
+
+    # 3. Negative schema assertions: missing required sub-key and invalid field type fail schema.
+    bad_missing = copy.deepcopy(cap_log)
+    del cast(dict[str, Any], bad_missing["horizon_cap_exceeded"])["trace_incomplete"]
+    with pytest.raises(ValidationError):
+        validator.validate(bad_missing)
+    assert validate_sim_audit_log_schema(bad_missing) is not None
+
+    bad_type = copy.deepcopy(cap_log)
+    cast(dict[str, Any], bad_type["horizon_cap_exceeded"])["replay_floor"] = "not-an-int"
+    with pytest.raises(ValidationError):
+        validator.validate(bad_type)
+    assert validate_sim_audit_log_schema(bad_type) is not None
+
+
+def test_adr017_replay_floor_cap_exhaustion_after_component_retirement() -> None:
+    """Replay-floor truncation after all ops retire sets trace_incomplete=True and validates."""
+    schema_obj = json.loads(AUDIT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    validator = Draft202012Validator(schema_obj)
+
+    p_cyc = 1.0e-4
+    mlir_text, wit_text = _stamp_custom_program(
+        [(0, 2, 0.0)],
+        d=5,
+        p_cyc=p_cyc,
+        eps_max=0.05,
+        d_buf_cyc=8,
+    )
+    res = simulate(mlir_text, wit_text, max_cycles=4, _replay_min_cycles=10)
+    assert res.verdict == "FAIL"
+    assert res.truncated is True
+    assert res.total_cycles == 4
+    assert res.horizon_cap_exceeded is not None
+    assert res.horizon_cap_exceeded["reason"] == "HORIZON_CAP_EXCEEDED"
+    assert res.horizon_cap_exceeded["incomplete_components"] == []
+    assert res.horizon_cap_exceeded["replay_floor"] == 10
+    assert res.horizon_cap_exceeded["trace_incomplete"] is True
+
+    fallback_effects = [
+        rec.effect for rec in res.effects if rec.effect.startswith("HORIZON_CAP_EXCEEDED:")
+    ]
+    assert len(fallback_effects) == 1
+    assert "trace_incomplete=true" in fallback_effects[0]
+    assert "replay_floor=10" in fallback_effects[0]
+
+    audit = res.to_audit_log()
+    assert audit["verdict"] == "FAIL"
+    assert audit["truncated"] is True
+    assert audit["horizon_cap_exceeded"] == res.horizon_cap_exceeded
+    validator.validate(audit)
+    assert validate_sim_audit_log_schema(audit) is None

@@ -1009,7 +1009,12 @@ class _SimRuntime:
                 return True
         return False
 
-    def _collect_horizon_cap_metadata(self, limit: int) -> dict[str, JsonValue]:
+    def _collect_horizon_cap_metadata(
+        self,
+        limit: int,
+        *,
+        replay_floor: int = 0,
+    ) -> dict[str, JsonValue]:
         incomplete_list: list[JsonValue] = []
         for cid in sorted(self.components):
             state = self.components[cid]
@@ -1028,14 +1033,17 @@ class _SimRuntime:
                         "unstarted_ops": unstarted,
                         "queued_items": queued,
                         "active_op_incomplete": active_incomplete,
-                        "eps_suffix": state.eps_suffix,
+                        "eps_suffix": max(0.0, float(state.eps_suffix)),
                     }
                 )
+        trace_incomplete = bool(replay_floor > 0 and self.total_cycles < replay_floor)
         return {
-            "code": "HORIZON_CAP_EXCEEDED",
-            "limit": limit,
-            "total_cycles": self.total_cycles,
-            "planned_end_cycle": self.planned_end_cycle,
+            "reason": "HORIZON_CAP_EXCEEDED",
+            "limit": int(limit),
+            "total_cycles": int(self.total_cycles),
+            "planned_end_cycle": int(self.planned_end_cycle),
+            "replay_floor": int(replay_floor),
+            "trace_incomplete": trace_incomplete,
             "incomplete_components": incomplete_list,
         }
 
@@ -1262,7 +1270,7 @@ class _SimRuntime:
         )
         if not finished and still_busy:
             self.truncated = True
-            cap_meta = self._collect_horizon_cap_metadata(limit)
+            cap_meta = self._collect_horizon_cap_metadata(limit, replay_floor=replay_floor)
             self.horizon_cap_exceeded = cap_meta
             incomplete = cap_meta["incomplete_components"]
             if isinstance(incomplete, list) and incomplete:
@@ -1288,11 +1296,17 @@ class _SimRuntime:
                             )
                         )
             else:
+                trace_flag = "true" if bool(cap_meta["trace_incomplete"]) else "false"
                 self.effects.append(
                     SimEffectRecord(
                         cycle=self.total_cycles,
                         component_id=0,
-                        effect=f"HORIZON_CAP_EXCEEDED:limit={limit},total_cycles={self.total_cycles}",
+                        effect=(
+                            f"HORIZON_CAP_EXCEEDED:limit={limit},"
+                            f"total_cycles={self.total_cycles},"
+                            f"replay_floor={replay_floor},"
+                            f"trace_incomplete={trace_flag}"
+                        ),
                     )
                 )
 

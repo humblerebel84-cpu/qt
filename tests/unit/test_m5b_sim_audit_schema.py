@@ -278,7 +278,7 @@ def test_m5b_audit_schema_clean_golden_20_seeded_stressed_and_fail_runs() -> Non
         assert stuck_res.verdict == "FAIL"
         assert stuck_res.truncated is True
         assert stuck_res.horizon_cap_exceeded is not None
-        assert stuck_res.horizon_cap_exceeded["code"] == "HORIZON_CAP_EXCEEDED"
+        assert stuck_res.horizon_cap_exceeded["reason"] == "HORIZON_CAP_EXCEEDED"
         assert any(rec.effect.startswith("HORIZON_CAP_EXCEEDED:") for rec in stuck_res.effects)
         assert stuck_audit["verdict"] == "FAIL"
         if expected_cycles is not None:

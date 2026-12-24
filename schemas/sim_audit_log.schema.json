@@ -71,6 +71,12 @@
       "items": {
         "$ref": "#/$defs/bufferSlotRecord"
       }
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "horizon_cap_exceeded": {
+      "$ref": "#/$defs/horizonCapExceeded"
     }
   },
   "$defs": {
@@ -412,6 +418,77 @@
             "CONSUMED",
             "EVICTED"
           ]
+        }
+      }
+    },
+    "horizonCapIncompleteComponent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "component_id",
+        "state",
+        "unstarted_ops",
+        "queued_items",
+        "active_op_incomplete",
+        "eps_suffix"
+      ],
+      "properties": {
+        "component_id": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "state": {
+          "$ref": "#/$defs/componentStateName"
+        },
+        "unstarted_ops": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "queued_items": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "active_op_incomplete": {
+          "type": "boolean"
+        },
+        "eps_suffix": {
+          "$ref": "#/$defs/nonNegFiniteNumber"
+        }
+      }
+    },
+    "horizonCapExceeded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "limit",
+        "total_cycles",
+        "planned_end_cycle",
+        "replay_floor",
+        "trace_incomplete",
+        "incomplete_components"
+      ],
+      "properties": {
+        "reason": {
+          "const": "HORIZON_CAP_EXCEEDED"
+        },
+        "limit": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "total_cycles": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "planned_end_cycle": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "replay_floor": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "trace_incomplete": {
+          "type": "boolean"
+        },
+        "incomplete_components": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/horizonCapIncompleteComponent"
+          }
         }
       }
     }

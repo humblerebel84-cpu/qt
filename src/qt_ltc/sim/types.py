@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import Literal
 
@@ -441,4 +442,8 @@ class SimulationResult:
                 }
                 for slot in self.live_buffer_slots
             ]
+        if self.truncated:
+            payload["truncated"] = True
+            if self.horizon_cap_exceeded is not None:
+                payload["horizon_cap_exceeded"] = copy.deepcopy(self.horizon_cap_exceeded)
         return payload

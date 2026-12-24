@@ -528,7 +528,7 @@ def test_m5b_sim_unresolved_state_fails_closed() -> None:
     assert stuck_reroute.verdict == "FAIL"
     assert stuck_reroute.truncated is True
     assert stuck_reroute.horizon_cap_exceeded is not None
-    assert stuck_reroute.horizon_cap_exceeded["code"] == "HORIZON_CAP_EXCEEDED"
+    assert stuck_reroute.horizon_cap_exceeded["reason"] == "HORIZON_CAP_EXCEEDED"
     assert stuck_reroute.total_cycles > 72
     assert stuck_reroute.final_component_states[0].state == "REROUTING"
     assert stuck_reroute.final_component_states[0].d_buf_effective == 14
@@ -552,7 +552,7 @@ def test_m5b_sim_unresolved_state_fails_closed() -> None:
     assert stuck_reset.verdict == "FAIL"
     assert stuck_reset.truncated is True
     assert stuck_reset.horizon_cap_exceeded is not None
-    assert stuck_reset.horizon_cap_exceeded["code"] == "HORIZON_CAP_EXCEEDED"
+    assert stuck_reset.horizon_cap_exceeded["reason"] == "HORIZON_CAP_EXCEEDED"
     assert stuck_reset.total_cycles > 72
     assert stuck_reset.final_component_states[0].state == "RESETTING"
 
