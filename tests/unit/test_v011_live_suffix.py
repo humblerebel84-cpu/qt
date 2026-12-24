@@ -517,26 +517,27 @@ def test_v011_d1_multicomponent_gap_and_fenced_queued_op_isolation() -> None:
     )
     entry_suffix = 12.0 * p_cyc
 
-    # At cycle 3 (max_cycles=3 -> cycles 0,1,2): cid=0 ran 3 cycles; cid=1 has not entered live window yet.
+    # At cycle 3 (max_cycles=3 -> cycles 0,1,2): shared pool debited 3*p_cyc once; both synced.
     early = simulate(mlir_text, wit_text, max_cycles=3)
     by_cid_early = {s.component_id: s for s in early.final_component_states}
     assert by_cid_early[0].eps_suffix == pytest.approx(entry_suffix - 3.0 * p_cyc, abs=1e-15)
     assert by_cid_early[0].eps_remaining == pytest.approx(0.05 - 3.0 * p_cyc, abs=1e-15)
-    assert by_cid_early[1].eps_suffix == pytest.approx(entry_suffix, abs=1e-15)
-    assert by_cid_early[1].eps_remaining == pytest.approx(0.05, abs=1e-15)
+    assert by_cid_early[1].eps_suffix == pytest.approx(entry_suffix - 3.0 * p_cyc, abs=1e-15)
+    assert by_cid_early[1].eps_remaining == pytest.approx(0.05 - 3.0 * p_cyc, abs=1e-15)
 
-    # At cycle 6 (max_cycles=6 -> cycles 0..5): cid=0 finished op0 with op2 pending (live gap debits
-    # cycles 0..5 while holding downstream=8*p_cyc); cid=1 started op1 at cycle 4 (debits cycles 4..5).
+    # At cycle 6 (max_cycles=6 -> cycles 0..5): cid=0 finished op0 (0..3) and holds across gap,
+    # while cid=1 runs op1 (4..5). Under ADR-018 single physical-cycle debit, cycles 0..5 debit
+    # 6*p_cyc total once, with synchronized shared_eps_suffix = 2*p_cyc (active op1) + 4*p_cyc (op2) = 6*p_cyc.
     mid = simulate(mlir_text, wit_text, max_cycles=6)
     by_cid_mid = {s.component_id: s for s in mid.final_component_states}
-    assert by_cid_mid[0].eps_suffix == pytest.approx(8.0 * p_cyc, abs=1e-15)
+    assert by_cid_mid[0].eps_suffix == pytest.approx(6.0 * p_cyc, abs=1e-15)
     assert by_cid_mid[0].eps_remaining == pytest.approx(0.05 - 6.0 * p_cyc, abs=1e-15)
     assert by_cid_mid[1].eps_suffix == pytest.approx(6.0 * p_cyc, abs=1e-15)
-    assert by_cid_mid[1].eps_remaining == pytest.approx(0.05 - 2.0 * p_cyc, abs=1e-15)
+    assert by_cid_mid[1].eps_remaining == pytest.approx(0.05 - 6.0 * p_cyc, abs=1e-15)
 
     # At cycle 10 end (max_cycles=11 -> cycles 0..10), EpochCommitEvent drained op2 AFTER cycle 10's
-    # VerdictOntimeEvent already ran, so op2 initializes elapsed=0 with eps_suffix == 4*p_cyc.
-    # cid=1 retired after cycle 7 (cycles 4..7 = 4 debits only, zero post-retirement debits 8..10).
+    # VerdictOntimeEvent already ran, so op2 initializes elapsed=0 with shared_eps_suffix == 4*p_cyc
+    # and synchronized shared_eps_remaining == 0.05 - 11*p_cyc across both components.
     at_drain = simulate(
         mlir_text,
         wit_text,
@@ -545,11 +546,12 @@ def test_v011_d1_multicomponent_gap_and_fenced_queued_op_isolation() -> None:
     )
     by_cid_drain = {s.component_id: s for s in at_drain.final_component_states}
     assert by_cid_drain[0].eps_suffix == pytest.approx(4.0 * p_cyc, abs=1e-15)
-    assert by_cid_drain[1].eps_suffix == 0.0
-    assert by_cid_drain[1].eps_remaining == pytest.approx(0.05 - 4.0 * p_cyc, abs=1e-15)
+    assert by_cid_drain[0].eps_remaining == pytest.approx(0.05 - 11.0 * p_cyc, abs=1e-15)
+    assert by_cid_drain[1].eps_suffix == pytest.approx(4.0 * p_cyc, abs=1e-15)
+    assert by_cid_drain[1].eps_remaining == pytest.approx(0.05 - 11.0 * p_cyc, abs=1e-15)
 
-    # ADR-017 dynamic drain: queued op2 drains all 4 cycles past planned_end_cycle=12 (cycles 11..14)
-    # and exits cleanly with eps_suffix == 0.0 on every component.
+    # ADR-017/ADR-018 dynamic drain: queued op2 drains all 4 cycles past planned_end_cycle=12 (cycles 11..14)
+    # paying single physical-cycle debit once per cycle (15*p_cyc total) and exits with eps_suffix == 0.0.
     fenced_run = simulate(
         mlir_text,
         wit_text,
@@ -559,6 +561,7 @@ def test_v011_d1_multicomponent_gap_and_fenced_queued_op_isolation() -> None:
     assert fenced_run.truncated is False
     assert fenced_run.total_cycles == 15
     assert fenced_run.epochs_committed == 1
+    assert fenced_run.accumulated_hazards == pytest.approx(15.0 * p_cyc, abs=1e-15)
     assert any(
         eff.component_id == 0 and eff.effect == "OP_START_QUEUED" and eff.cycle == 8
         for eff in fenced_run.effects
@@ -567,7 +570,7 @@ def test_v011_d1_multicomponent_gap_and_fenced_queued_op_isolation() -> None:
     assert by_cid_end[0].eps_suffix == 0.0
     assert by_cid_end[0].eps_remaining == pytest.approx(0.05 - 15.0 * p_cyc, abs=1e-15)
     assert by_cid_end[1].eps_suffix == 0.0
-    assert by_cid_end[1].eps_remaining == pytest.approx(0.05 - 4.0 * p_cyc, abs=1e-15)
+    assert by_cid_end[1].eps_remaining == pytest.approx(0.05 - 15.0 * p_cyc, abs=1e-15)
     # Verify exact op-hazard helper aligns with static suffix entry.
     mod = parse_mlir(mlir_text)
     assert sum(

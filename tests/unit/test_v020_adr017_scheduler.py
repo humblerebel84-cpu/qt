@@ -381,7 +381,7 @@ def test_adr017_post_retirement_termination_ignores_far_stress_events() -> None:
 
 
 def test_adr017_live_window_pre_start_inter_op_fenced_retirement_and_zero_op() -> None:
-    """Verify exact pre-start (0), inter-op/FENCED idle (charged), and post-retirement (0) debits."""
+    """Verify exact shared single-cycle debits across live, zero-op, and retired windows."""
     p_cyc = 1.0e-4
     mlir_text, wit_text = _stamp_custom_program(
         [(0, 3, 0.0), (1, 5, 0.0), (0, 2, 0.0)],
@@ -393,13 +393,15 @@ def test_adr017_live_window_pre_start_inter_op_fenced_retirement_and_zero_op() -
     res = simulate(mlir_text, wit_text)
     assert res.verdict == "PASS"
     assert res.total_cycles == 10
+    assert res.accumulated_hazards == pytest.approx(10.0 * p_cyc, abs=1e-15)
     by_cid = {s.component_id: s for s in res.final_component_states}
     assert by_cid[0].eps_remaining == pytest.approx(0.05 - 10.0 * p_cyc, abs=1e-15)
     assert by_cid[0].eps_suffix == 0.0
-    assert by_cid[1].eps_remaining == pytest.approx(0.05 - 5.0 * p_cyc, abs=1e-15)
+    assert by_cid[1].eps_remaining == pytest.approx(0.05 - 10.0 * p_cyc, abs=1e-15)
     assert by_cid[1].eps_suffix == 0.0
 
-    # Zero-planned-ops component cid=99 never enters live window and incurs zero auto debits.
+    # Zero-planned-ops component cid=99 never enters live window, causes zero extra debits,
+    # and reflects synchronized shared_eps_remaining at run end.
     mod = parse_mlir(mlir_text)
     rt = _SimRuntime(
         mod,
@@ -414,15 +416,16 @@ def test_adr017_live_window_pre_start_inter_op_fenced_retirement_and_zero_op() -
     rt.run((), max_cycles=None)
     assert 99 not in rt.started_components
     assert 99 not in rt.live_components
-    assert rt.components[99].eps_remaining == pytest.approx(0.05, abs=1e-15)
+    assert rt.accumulated_hazards == pytest.approx(3.0 * p_cyc, abs=1e-15)
+    assert rt.components[99].eps_remaining == pytest.approx(0.05 - 3.0 * p_cyc, abs=1e-15)
 
 
 def test_adr017_zero_latency_op_single_and_chained_boundaries() -> None:
-    """Zero-latency single op retires with zero idle debits; chained latency=0 op stays live in gap."""
+    """Zero-latency single op retires immediately; chained latency=0 op pays single shared cycle debit."""
     p_cyc = 1.0e-4
 
     # (a) Single latency=0 op on cid=0 alongside active cid=1 (latency=5):
-    #     cid=0 executes and retires in cycle 0 with ZERO ontime debits despite cid=1 running cycles 0..4.
+    #     cid=0 retires in cycle 0 with error_cost=0.002; cid=1 runs cycles 0..4 (5*p_cyc once).
     mlir_solo0, wit_solo0 = _stamp_custom_program(
         [(0, 0, 0.002), (1, 5, 0.0)],
         p_cyc=p_cyc,
@@ -431,13 +434,14 @@ def test_adr017_zero_latency_op_single_and_chained_boundaries() -> None:
     res_a = simulate(mlir_solo0, wit_solo0)
     assert res_a.verdict == "PASS"
     assert res_a.total_cycles == 5
+    assert res_a.accumulated_hazards == pytest.approx(0.002 + 5.0 * p_cyc, abs=1e-15)
     by_a = {s.component_id: s for s in res_a.final_component_states}
-    assert by_a[0].eps_remaining == pytest.approx(0.05 - 0.002, abs=1e-15)
+    assert by_a[0].eps_remaining == pytest.approx(0.05 - 0.002 - 5.0 * p_cyc, abs=1e-15)
     assert by_a[0].eps_suffix == 0.0
-    assert by_a[1].eps_remaining == pytest.approx(0.05 - 5.0 * p_cyc, abs=1e-15)
+    assert by_a[1].eps_remaining == pytest.approx(0.05 - 0.002 - 5.0 * p_cyc, abs=1e-15)
 
     # (b) cid=0 starts with latency=0 op at cycle 0, followed by cid=1 (lat=5, cycles 0..4),
-    #     then cid=0 runs op2 (lat=3, cycles 5..7). cid=0 stays live through gap 0..4 + active 5..7.
+    #     then cid=0 runs op2 (lat=3, cycles 5..7). Single physical-cycle debit pays 8*p_cyc once + 0.002.
     mlir_chain0, wit_chain0 = _stamp_custom_program(
         [(0, 0, 0.002), (1, 5, 0.0), (0, 3, 0.0)],
         p_cyc=p_cyc,
@@ -446,10 +450,11 @@ def test_adr017_zero_latency_op_single_and_chained_boundaries() -> None:
     res_b = simulate(mlir_chain0, wit_chain0)
     assert res_b.verdict == "PASS"
     assert res_b.total_cycles == 8
+    assert res_b.accumulated_hazards == pytest.approx(0.002 + 8.0 * p_cyc, abs=1e-15)
     by_b = {s.component_id: s for s in res_b.final_component_states}
     assert by_b[0].eps_remaining == pytest.approx(0.05 - 0.002 - 8.0 * p_cyc, abs=1e-15)
     assert by_b[0].eps_suffix == 0.0
-    assert by_b[1].eps_remaining == pytest.approx(0.05 - 5.0 * p_cyc, abs=1e-15)
+    assert by_b[1].eps_remaining == pytest.approx(0.05 - 0.002 - 8.0 * p_cyc, abs=1e-15)
 
 
 def test_adr017_single_component_idle_headroom_abort_and_tight_pass_boundary() -> None:

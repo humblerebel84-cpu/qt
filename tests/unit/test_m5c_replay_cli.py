@@ -827,9 +827,9 @@ def test_m5c_multicomponent_post_horizon_attribution() -> None:
         tail_alpha=2.0,
     )
 
-    # 1. Healthy 950-round shot beyond planned_horizon=50: under ADR-017, comp 0 is live
-    #    during cycles 0..24 (25 cycles) and comp 1 is live during cycles 25..49 (25 cycles),
-    #    plus 900 explicit replay VerdictOntimeEvents (50..949) = 925 cycles debited each.
+    # 1. Healthy 950-round shot beyond planned_horizon=50: under ADR-018, the module pays
+    #    both ops' discrete error_cost (2 * 1e-6) plus one physical-cycle debit per round
+    #    (50 planned cycles 0..49 + 900 explicit replay VerdictOntimeEvents 50..949 = 950 cycles).
     healthy_rep = replay_zenodo_slice(
         two_mlir,
         two_witness,
@@ -842,14 +842,15 @@ def test_m5c_multicomponent_post_horizon_attribution() -> None:
     assert audit["total_cycles"] == 950
     comps = cast(list[dict[str, Any]], audit["final_component_states"])
     assert [c["component_id"] for c in comps] == [0, 1]
-    expected_eps = 1.0e-2 - 1.0e-6 - 925.0 * 1.9e-7
+    expected_eps = 1.0e-2 - 2.0e-6 - 950.0 * 1.9e-7
     for comp in comps:
         assert comp["state"] == "RUNNING"
         assert comp["eps_remaining"] == pytest.approx(expected_eps, abs=1e-12)
     assert comps[0]["eps_remaining"] == pytest.approx(comps[1]["eps_remaining"], abs=1e-15)
 
-    # 2. Post-horizon overweight burst (w=21 > w_cut=20 at cycles 52..54): BOTH components debit & degrade
-    #    (25 live cycles each in 0..49 + 2 ontime explicit in 50..51 + 3 late bursts in 52..54).
+    # 2. Post-horizon overweight burst (w=21 > w_cut=20 at cycles 52..54): ADR-018 emits one
+    #    VerdictLateEvent per trace round routed to replay_owner_cid=0 (3 Tier-2 incidents, not 6);
+    #    50 planned cycles + 2 post-horizon ontime (50..51) + 3 late bursts (52..54) = 52*1.9e-7 + 3*1.1e-5.
     weights = [1] * 52 + [21, 21, 21]
     burst_rep = replay_zenodo_slice(
         two_mlir,
@@ -859,22 +860,20 @@ def test_m5c_multicomponent_post_horizon_attribution() -> None:
     )
     assert burst_rep.shots_passed == 1
     assert burst_rep.shots_invariant_violation == 0
-    assert burst_rep.tier_incident_totals["tier2"] == 6
+    assert burst_rep.tier_incident_totals["tier2"] == 3
     b_audit = burst_rep.audit_logs[0]
     assert b_audit["total_cycles"] == 55
     b_comps = cast(list[dict[str, Any]], b_audit["final_component_states"])
-    expected_burst_eps = 1.0e-2 - 1.0e-6 - 27.0 * 1.9e-7 - 3.0 * 1.1e-5
+    expected_burst_eps = 1.0e-2 - 2.0e-6 - 52.0 * 1.9e-7 - 3.0 * 1.1e-5
+    assert b_comps[0]["state"] == "DEGRADED"
+    assert b_comps[1]["state"] == "RUNNING"
     for comp in b_comps:
-        assert comp["state"] == "DEGRADED"
         assert comp["eps_remaining"] == pytest.approx(expected_burst_eps, abs=1e-12)
     incidents = cast(list[dict[str, Any]], b_audit["incidents"])
     assert sorted((inc["cycle"], inc["component_id"]) for inc in incidents) == [
         (52, 0),
-        (52, 1),
         (53, 0),
-        (53, 1),
         (54, 0),
-        (54, 1),
     ]
 
 
@@ -952,7 +951,7 @@ def test_m5c_base_stress_events_component_validation() -> None:
     assert c0_rep.tier_incident_totals["tier1"] == 1
     assert c0_rep.audit_logs[0]["total_cycles"] == 80
 
-    # 4. Positive: declared component_id=1 on two-component module succeeds (25 live + 30 explicit = 55 cycles each)
+    # 4. Positive: declared component_id=1 on two-component module succeeds (2*1e-6 error + 80 cycles once)
     c1_rep = replay_zenodo_slice(
         two_mlir,
         two_witness,
@@ -978,7 +977,7 @@ def test_m5c_base_stress_events_component_validation() -> None:
     c1_audit = c1_rep.audit_logs[0]
     assert c1_audit["total_cycles"] == 80
     comps = cast(list[dict[str, Any]], c1_audit["final_component_states"])
-    expected_eps = 1.0e-2 - 1.0e-6 - 55.0 * 1.9e-7
+    expected_eps = 1.0e-2 - 2.0e-6 - 80.0 * 1.9e-7
     for comp in comps:
         assert comp["eps_remaining"] == pytest.approx(expected_eps, abs=1e-12)
 
