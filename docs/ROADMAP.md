@@ -124,7 +124,9 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - Discrete-event horizon and idle-component accounting (`v0.1.1` Track 1 audit item 3.2 — **resolved on `feat/v020-adr017-scheduler` per `ADR-017`**):
   - [x] Dynamic drain horizon continues advancing auto `VerdictOntimeEvent`s past `planned_end_cycle` while queued/paused ops drain to `eps_suffix == 0.0`, failing closed (`truncated = True`, `verdict = "FAIL"`, `HORIZON_CAP_EXCEEDED`) if the deterministic cycle cap is exhausted.
   - [x] Live-component idle-window debits begin at each component's first `_execute_op_start`, continue across inter-op and `FENCED` gaps while live, and end permanently at retirement (`unstarted == 0`, no queued ops, active op `completed == True`) or `ABORTED`.
-- Cross-component error-budget reconciliation (**`ADR-018`**, deferred): reconcile the static verifier's single module-global `eps_max` and global backward DAG `eps_suffix` with `_SimRuntime`'s independent per-component `eps_remaining` pools (plus optional static inter-op idle-gap reservation) before making multi-component FTQC error-budget claims.
+- Cross-component error-budget reconciliation (**`ADR-018`**, Option A resolved on `feat/v020-adr018-budget`):
+  - [x] Reconcile `_SimRuntime` with the static module-global `ltc` v1.0 contract via a single shared `eps_remaining` pool, monotonic program-wide `shared_eps_suffix` frontier, single physical-cycle `active_patches` debit with replay deduplication, and immediate module-fatal Tier-4 abort.
+  - [ ] Deferred to `ltc` v2.0: Option B per-component partitioned `eps_max[c]` / `active_patches[c]` for multi-tenant spatially disjoint QPU scheduling, plus optional static inter-op idle-gap reservation.
 
 ---
 

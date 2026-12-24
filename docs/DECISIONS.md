@@ -187,3 +187,86 @@ At the same time, `docs/SPEC_LTC_V1.md:111` and `:162` explicitly specify that `
 - Queued operations delayed past `planned_end_cycle` drain to completion when headroom suffices, ending with `eps_suffix == 0.0`, or abort/fail closed via `HEADROOM_EXHAUSTED` / `HORIZON_CAP_EXCEEDED` instead of silently returning `PASS`.
 - Multi-component schedules no longer over-debit unstarted or already-retired components, while faithfully charging live components during inter-op and `FENCED` waits.
 - `tests/unit/test_v011_live_suffix.py:507-562` (which pinned the old pre-start debit and horizon-truncation `PASS` behaviors) is updated to assert the `ADR-017` lifecycle rules.
+
+---
+
+## ADR-018 — Module-Global Shared Runtime Budget, Program-Wide Suffix Frontier, Single Physical-Cycle Debit, and Module-Fatal Tier-4 Abort (Locked 2026-12-24)
+
+**Status:** Locked (reconciles runtime multi-component accounting with the static module-global `ltc` v1.0 contract; no changes to `checks_static.py`, `witness_bundle.schema.json`, `qir/`, or `ADR-015`/`ADR-016`/`ADR-017`).
+**Related Specs & Code:** `docs/SPEC_LTC_V1.md` (`:90-92`, `:111`, `:142`, `:162`), `docs/DECISIONS.md` (`ADR-017`), `src/qt_ltc/sim/{simulator.py,fsm.py,types.py,zenodo_replay.py}`, `schemas/sim_audit_log.schema.json`, `tests/unit/{test_m5c_replay_cli.py,test_v011_live_suffix.py,test_v020_adr017_scheduler.py,test_v020_adr018_budget.py}`.
+
+### Context
+
+The static `ltc` v1.0 compiler pipeline (`checks_static.py`, `pass_hazard.py`, `gate.py`, `witness_bundle.schema.json`, and the 12-slot `!qir.ltc.admitted` tuple) models error budget (`ltc.eps_max`), active patch count (`ltc.active_patches`), and backward DAG reserve (`eps_suffix`) strictly as module-global scalars under a single program failure bound $P_{\text{fail}} \le \varepsilon_{\max}$.
+
+Prior to `ADR-018`, `_SimRuntime` violated this contract on multi-component modules in four ways:
+1. `_initial_component()` cloned `eps_max` independently onto every `ComponentState`, granting $C \cdot \varepsilon_{\max}$ total runtime capacity so two components could each consume $0.6\,\varepsilon_{\max}$ and still return `PASS`.
+2. Each component maintained a local `eps_suffix` instead of a single program-wide reserve matching the static DAG frontier.
+3. `_schedule_auto_events()` and `replay_zenodo_slice()` emitted per-component `VerdictOntimeEvent` / `VerdictLateEvent` records on every cycle, charging $K \cdot \text{active\_patches} \cdot p_{\text{cyc}}$ when $K$ components were concurrently live (and duplicating single-hardware-trace replay bursts $C$ times).
+4. A Tier-4 abort on one component stopped only that component while surviving components continued executing and draining budget.
+
+### Decision (Option A — Module-Global Shared Runtime Budget)
+
+#### 1. Shared Budget Pool Synchronization & Watermark Propagation
+- `_SimRuntime` owns a single module-global `shared_eps_remaining` initialized to `module.budget.eps_max`, a single `shared_eps_suffix`, and a running `accumulated_hazards` counter initialized to `0.0`.
+- **Mandatory sync boundary:** `_SimRuntime` synchronizes `state.eps_remaining = shared_eps_remaining` and `state.eps_suffix = shared_eps_suffix` before every state-mutating transition and writes back the updated pool immediately afterward across **all** transition paths:
+  1. `_apply_component_event()` invoking `fsm.transition(state, event, context)`,
+  2. `_execute_op_start()` (including its `HEADROOM_EXHAUSTED` check and `op.error_cost` debit),
+  3. `_drain_queue()` (queued op/event releases), and
+  4. `_advance_post_cycle_reserves()` and `_sync_component_lifecycle()`.
+- **Debit conservation:** After every transition where `pre_eps = shared_eps_remaining` drops to `post_eps = updated_state.eps_remaining`, `_SimRuntime` records `delta = max(0.0, pre_eps - post_eps)`, sets `shared_eps_remaining = post_eps`, and adds `delta` to `accumulated_hazards` (including clamped abort debits). At run end, `eps_remaining_final == shared_eps_remaining`, every entry in `final_component_states[]` carries the synchronized `shared_eps_remaining`, truncation metadata (`_collect_horizon_cap_metadata()`) reads synchronized shared values, and `accumulated_hazards == max(0.0, eps_max - eps_remaining_final)` within floating-point tolerance (`1e-12`).
+- **Watermark propagation:** Whenever a shared debit leaves the module non-aborted and `shared_eps_remaining <= admitted.eps_wc`, every live component currently in `"RUNNING"` immediately transitions to `"DEGRADED"` (components paused in `"FENCED"`, `"REROUTING"`, or `"RESETTING"` retain their active state and observe the synchronized `shared_eps_remaining` upon exit). When a previously unstarted component starts its first op while `shared_eps_remaining <= admitted.eps_wc`, it enters `"DEGRADED"` immediately upon start.
+
+#### 2. Program-Wide `shared_eps_suffix` Frontier Algorithm
+Let `planned = [op_0, ..., op_{N-1}]` be the ordered operations along the selected CFG execution path, with static per-op hazard $h_i = L_i \cdot r_{\text{cyc,resid}} + e_i$ (where $L_i = \text{op}_i.\text{latency\_cyc}$, $e_i = \text{op}_i.\text{error\_cost}$, and $r_{\text{cyc,resid}} = \text{active\_patches} \cdot p_{\text{cyc,resid}}$) and static downstream tail $D_i = \max(0.0,\ \text{op}_i.\text{eps\_suffix} - h_i)$.
+
+Because ops are dispatched from `planned` strictly in index order $0, 1, \dots, N-1$, at any simulation instant every index $i \in \{0, \dots, N-1\}$ is in exactly one of four states: `UNSTARTED`, `QUEUED`, `ACTIVE` (with integer cycles elapsed $0 \le \text{elapsed}_i < L_i$ after $e_i$ was stripped on start), or `COMPLETED`. Let $U = \{i \mid \text{op}_i \text{ is UNSTARTED}\}$. Define the frontier index $f = \min(U)$ if $U \neq \emptyset$, else $f = N$ (so all $i < f$ are dispatched and all $i \ge f$ are `UNSTARTED`).
+
+Define the unstarted tail reserve $T(f)$:
+- If $N = 0$: $T(0) = 0.0$.
+- If $f = 0$ and $N > 0$: $T(0) = \text{entry\_suffix}$ (`op_0.eps_suffix`).
+- If $0 < f < N$:
+  - If `op_{f-1}` is `ACTIVE` or `QUEUED` (execution has not yet exited `op_{f-1}`'s block into `op_f`'s CFG branch): $T(f) = \max(\text{op}_f.\text{eps\_suffix},\ D_{f-1})$.
+  - If `op_{f-1}` is `COMPLETED` (the CFG branch to `op_f` has been resolved): $T(f) = \text{op}_f.\text{eps\_suffix}$.
+- If $f = N$ (all planned ops dispatched):
+  - If `op_{N-1}` is `ACTIVE` or `QUEUED`: $T(N) = D_{N-1}$.
+  - If `op_{N-1}` is `COMPLETED`: $T(N) = 0.0$.
+
+The program-wide live reserve is:
+$$\text{shared\_eps\_suffix} = \sum_{i \in \text{ACTIVE}} \max(0,\ L_i - \text{elapsed}_i)\, r_{\text{cyc,resid}} \;+\; \sum_{i \in \text{QUEUED}} h_i \;+\; T(f)$$
+
+Invariants guaranteed by construction:
+- Disjoint partitioning of $\{0, \dots, f-1\}$ (`ACTIVE`/`QUEUED`/`COMPLETED`) and $\{f, \dots, N-1\}$ ($T(f)$) prevents both double-counting and premature release of worst-case CFG branch reserves on `seeded` fast branches prior to exiting the branching op.
+- Reduces identically to Track 1 (`D1`) per-op live suffix decay on single-component linear schedules (including 1-op vs. 31-op equivalence).
+- `shared_eps_suffix >= 0.0` at every cycle, and `shared_eps_suffix == 0.0` identically once every planned op is `COMPLETED`.
+
+#### 3. Single Physical-Cycle `active_patches` Debit & Replay Deduplication
+- **Eligible live set:** On cycle $t$, let $E_t = \{c \in \text{live\_components} \mid \text{state}[c].\text{state} \in \{\text{"RUNNING"}, \text{"DEGRADED"}, \text{"FENCED"}\}\}$, preserving `ADR-017` liveness and `REROUTING`/`RESETTING` pause semantics.
+- **Single auto-cycle debit owner & explicit `VerdictOntimeEvent` single-debit guards:**
+  - When $E_t \neq \emptyset$ and no explicit clean (`w <= w_cut`) `VerdictOntimeEvent` targeting an eligible component in $E_t$ is already scheduled for cycle $t$, `_schedule_auto_events()` emits **one** auto `VerdictOntimeEvent` targeting the deterministic cycle-debit owner:
+    $$c^* = \arg\max_{c \in E_t} \bigl(\text{state}[c].p_{\text{cyc}},\ -c\bigr)$$
+    (highest current `p_cyc`, breaking ties by lowest `component_id`, dynamically reflecting `code_convert` / reroute / reset template changes).
+  - Auto `VerdictOntimeEvent` is **not** skipped on cycles with an explicit `VerdictLateEvent`, on cycles with an overweight explicit `VerdictOntimeEvent` (`w > w_cut`, which routes into `fsm._handle_late()`), or when an explicit `VerdictOntimeEvent` targets a paused/non-live/undeclared component (`not in E_t`).
+  - At most **one** clean (`w <= w_cut`) `VerdictOntimeEvent` physical-cycle debit executes per cycle $t$:
+    1. When an eligible clean explicit `VerdictOntimeEvent` replaces the auto tick (or when auto runs first), it debits `active_patches * max_{c in E_t}(state[c].p_cyc)` once against `shared_eps_remaining`; any subsequent clean `VerdictOntimeEvent` on the same cycle (including drained queue overlaps) is suppressed cleanly (`IGNORED_DUPLICATE_CYCLE_VERDICT`, zero debit).
+    2. An explicit clean `VerdictOntimeEvent` targeting a paused component (`REROUTING`/`RESETTING`) queues FIFO normally without suppressing $E_t$'s auto tick.
+    3. Direct `simulate()` (and `_SimRuntime.run()`) rejects any component-targeted stress event referencing an undeclared `component_id` (`component_id` absent from `planned`) with `ValueError("... undeclared component_id=<id>...")`, matching `replay_zenodo_slice()` `base_stress_events` validation and preventing phantom component allocation or shared-pool debits (global `HeraldEvent` and `BufferTickEvent` remain allowed). An explicit clean `VerdictOntimeEvent` targeting a non-live/retired declared component while $E_t \neq \emptyset$ is ignored (`IGNORED_NONLIVE_CLEAN_VERDICT`, zero debit).
+    4. When $E_t = \emptyset$ (post-horizon trace replay), the first clean explicit `VerdictOntimeEvent` targeting a declared non-aborted component executes once using `max(p_cyc)` across non-aborted declared components (preventing post-horizon undercharging when a peer component rerouted to a higher `p_cyc`).
+- **Whole-chip cycle advancement:** On any cycle $t$ where at least one physical verdict debit (`VerdictOntimeEvent` including overweight `w > w_cut` late fallback, or `VerdictLateEvent`) executes (including when both execute on cycle $t$), `_advance_post_cycle_reserves()` advances `elapsed_cyc += 1` (at most once per cycle $t$) for every active incomplete op owned by a component in $E_t$, not solely for $c^*$.
+- **Watermark symmetry & same-cycle `seq` ordering:** When `VerdictLateEvent` (or overweight `VerdictOntimeEvent`) triggers `LATE_VERDICT_FALLBACK`, all live components currently in `"RUNNING"` enter `"DEGRADED"` symmetrically. If a subsequent clean `VerdictOntimeEvent` executes while `shared_eps_remaining > admitted.eps_wc` (restoring `"RUNNING"` via `fsm._watermark_state()`), all live `"DEGRADED"` components synchronize back to `"RUNNING"` together with the owner so live component states never drift across peers; once `shared_eps_remaining <= admitted.eps_wc`, all live components remain `"DEGRADED"`. Same-cycle explicit stress events execute in deterministic input order (scheduler `seq`); explicit late events scheduled before explicit clean ontime events therefore match auto-ontime + late ordering. Hazard totals are order-symmetric; final watermark state depends on whether a clean ontime follows the late event above `eps_wc`.
+- **Discrete shocks remain additive:** `op.error_cost`, `EpochCommitEvent` reroute hazard, `WaitTimeoutEvent`, and explicit per-component `base_stress_events` injections remain additive debits against `shared_eps_remaining`.
+- **Replay deduplication (`zenodo_replay.py`):** `replay_zenodo_slice()` emits **one** physical-round `VerdictLateEvent` or post-horizon `VerdictOntimeEvent` per trace round (never `len(component_ids)` duplicates), routed deterministically to `min(component_ids)` (since all components initialize on the same `resid_tmpl` at entry, while runtime `max(p_cyc)` cycle ownership and post-horizon `max(p_cyc)` / `DEGRADED` propagation remain module-global in `_SimRuntime`). Explicit `base_stress_events` keep independent per-component validation and additive injection semantics.
+
+#### 4. Module-Fatal Tier-4 Abort Scope, Precedence, & Final State Representation
+- **Immediate module-fatal halt:** Any Tier-4 abort (`state.state == "ABORTED"`) triggered on any component—from `_execute_op_start()` (`HEADROOM_EXHAUSTED`), `_drain_queue()`, `_apply_component_event()` (`_handle_ontime`, `_handle_late`, `_handle_wait_timeout`, `DEFECT_OUT_OF_ENVELOPE`, `PROFILE_MISMATCH_SLOWER`, reroute/fence Tier-4 paths), or `EpochCommitEvent`—halts the entire module immediately on that cycle.
+- **Post-abort state & provenance:**
+  - The triggering component's original Tier-4 `Incident` (carrying causing `component_id`, trigger code, and debit) is preserved verbatim.
+  - All other components in `components` are synchronized to `shared_eps_remaining` and marked `state = "ABORTED"` in the final result (with a deterministic `MODULE_FATAL_ABORT:trigger_comp=<cid>,target_comp=<target>,cycle=<t>` effect record when other components were forced to abort).
+  - `live_components` is cleared immediately, no subsequent auto events or later cycles execute, and `total_cycles` records the abort cycle count (matching single-component abort semantics).
+- **Verdict precedence in `build_result()`:**
+  1. `"FAIL"` if `guard_violations` is non-empty OR `truncated` is `True`.
+  2. `"ABORTED"` if module-fatal Tier-4 abort occurred (and neither guard violations nor truncation occurred). A clean Tier-4 abort prior to hitting `max_cycles` / `_replay_min_cycles` is **not** marked `truncated` and returns `"ABORTED"`.
+  3. `"PASS"` otherwise.
+
+### Scope & Deferral
+- Option B (partitioned per-component `eps_max[c]`, `active_patches[c]`, and multi-slot witness/QIR schemas) remains deferred to a future `ltc` v2.0 schema bump if multi-tenant spatially disjoint QPU scheduling is introduced.

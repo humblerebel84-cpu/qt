@@ -749,6 +749,10 @@ def replay_zenodo_slice(
     planned_horizon = sum(op.latency_cyc for op in planned_ops)
     component_ids = tuple(sorted({op.component_id for op in planned_ops} or {0}))
     planned_component_set = frozenset(component_ids)
+    # All components initialize on resid_tmpl at entry (identical initial d_eps_drop/p_cyc),
+    # so the initial conservative tie-break resolves deterministically to the lowest component_id
+    # while runtime max(p_cyc) cycle ownership and DEGRADED propagation remain global in _SimRuntime.
+    replay_owner_cid = min(component_ids)
     normalized_base = _normalize_stress_events(base_stress_events)
     for base_item in normalized_base:
         comp_obj: object = getattr(base_item.event, "component_id", None)
@@ -791,31 +795,29 @@ def replay_zenodo_slice(
             all_latencies_ns.append(t_total_ns)
             lat_cycles = math.ceil(t_total_ns / tau_se_ns)
             if lat_cycles > d_buf_cyc or weight > resid_tmpl.w_cut:
-                for comp_id in component_ids:
-                    round_events.append(
-                        (
-                            cycle_idx,
-                            VerdictLateEvent(
-                                cycle=cycle_idx,
-                                component_id=comp_id,
-                                delta=(),
-                                w=weight,
-                            ),
-                        )
+                round_events.append(
+                    (
+                        cycle_idx,
+                        VerdictLateEvent(
+                            cycle=cycle_idx,
+                            component_id=replay_owner_cid,
+                            delta=(),
+                            w=weight,
+                        ),
                     )
+                )
             elif cycle_idx >= planned_horizon:
-                for comp_id in component_ids:
-                    round_events.append(
-                        (
-                            cycle_idx,
-                            VerdictOntimeEvent(
-                                cycle=cycle_idx,
-                                component_id=comp_id,
-                                delta=(),
-                                w=weight,
-                            ),
-                        )
+                round_events.append(
+                    (
+                        cycle_idx,
+                        VerdictOntimeEvent(
+                            cycle=cycle_idx,
+                            component_id=replay_owner_cid,
+                            delta=(),
+                            w=weight,
+                        ),
                     )
+                )
 
         sim_result = simulate(
             mlir_text,

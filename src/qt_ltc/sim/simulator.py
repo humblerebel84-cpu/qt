@@ -62,6 +62,7 @@ class _PlannedOp:
     error_cost: float
     eps_suffix: float
     component_id: int
+    op_index: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,7 +640,9 @@ class _SimRuntime:
     ) -> None:
         self.module = module
         self.config = config
-        self.planned = planned
+        self.planned: tuple[_PlannedOp, ...] = tuple(
+            replace(op, op_index=idx) for idx, op in enumerate(planned)
+        )
         self.seam_d = seam_d
         self.seam_mode = seam_mode
         self.witness_verified = witness_verified
@@ -676,17 +679,40 @@ class _SimRuntime:
         self.resid_template = self.templates_by_id[module.resid_tmpl_id]
         self.resid_p_cyc = float(module.active_patches) * self.resid_template.p_cyc
         self.entry_suffix = _witness_entry_suffix(witness_map)
+        self._op_status: list[str] = ["UNSTARTED"] * len(self.planned)
+        self._op_hazard: tuple[float, ...] = tuple(
+            float(op.latency_cyc) * self.resid_p_cyc + op.error_cost for op in self.planned
+        )
+        self._op_downstream: tuple[float, ...] = tuple(
+            max(0.0, op.eps_suffix - haz)
+            for op, haz in zip(self.planned, self._op_hazard, strict=True)
+        )
+        self._active_ops: dict[int, _ActiveOpReserve] = {}
+        self._adhoc_active_reserves: dict[int, _ActiveOpReserve] = {}
+        self.shared_eps_remaining: float = float(self.module.budget.eps_max)
+        self.accumulated_hazards: float = 0.0
+        self.module_aborted: bool = False
+        self.abort_cycle: int | None = None
+        self._explicit_ontime_events_by_cycle: dict[int, list[VerdictOntimeEvent]] = {}
+        self._cycle_advance_op_indices: set[int] = set()
+        self._ops_started_after_verdict_in_cycle: set[int] = set()
+        self._cycle_had_verdict_debit: bool = False
+        self._cycle_had_clean_ontime_debit: bool = False
+        self.shared_eps_suffix: float = self._compute_shared_eps_suffix()
+        self._declared_components: frozenset[int] = frozenset(
+            {op.component_id for op in self.planned} or {0}
+        )
         self.components: dict[int, ComponentState] = {}
         self.queues: dict[int, list[_QueuedAction]] = {}
-        for comp_id in sorted({op.component_id for op in planned} or {0}):
+        for comp_id in sorted(self._declared_components):
             self.components[comp_id] = self._initial_component(comp_id)
             self.queues[comp_id] = []
-        self.planned_end_cycle = sum(op.latency_cyc for op in planned)
+        self.planned_end_cycle = sum(op.latency_cyc for op in self.planned)
         self.planned_start_cycles: tuple[int, ...] = tuple(
-            sum(op.latency_cyc for op in planned[:idx]) for idx in range(len(planned))
+            sum(op.latency_cyc for op in self.planned[:idx]) for idx in range(len(self.planned))
         )
         self.unstarted_ops_by_comp: dict[int, int] = {}
-        for planned_op in planned:
+        for planned_op in self.planned:
             self.unstarted_ops_by_comp[planned_op.component_id] = (
                 self.unstarted_ops_by_comp.get(planned_op.component_id, 0) + 1
             )
@@ -694,18 +720,150 @@ class _SimRuntime:
         self.started_components: set[int] = set()
         self.live_components: set[int] = set()
         self.retired_components: set[int] = set()
-        self._hazard_debited_components_in_cycle: set[int] = set()
         self.total_cycles = 0
         self.truncated = False
         self.horizon_cap_exceeded: dict[str, JsonValue] | None = None
 
+    def _compute_shared_eps_suffix(self) -> float:
+        n_ops = len(self.planned)
+        if n_ops == 0:
+            return 0.0
+        active_sum = 0.0
+        for reserve in self._active_ops.values():
+            if not reserve.completed:
+                rem_cyc = max(0, reserve.latency_cyc - reserve.elapsed_cyc)
+                active_sum += float(rem_cyc) * self.resid_p_cyc
+        queued_sum = 0.0
+        frontier: int | None = None
+        for idx in range(n_ops):
+            status = self._op_status[idx]
+            if status == "QUEUED":
+                queued_sum += self._op_hazard[idx]
+            elif status == "UNSTARTED" and frontier is None:
+                frontier = idx
+        if frontier is None:
+            frontier = n_ops
+        if frontier == 0:
+            tail = self.planned[0].eps_suffix
+        elif frontier < n_ops:
+            prev_idx = frontier - 1
+            if self._op_status[prev_idx] in ("ACTIVE", "QUEUED"):
+                tail = max(self.planned[frontier].eps_suffix, self._op_downstream[prev_idx])
+            else:
+                tail = self.planned[frontier].eps_suffix
+        else:
+            last_idx = n_ops - 1
+            if self._op_status[last_idx] in ("ACTIVE", "QUEUED"):
+                tail = self._op_downstream[last_idx]
+            else:
+                tail = 0.0
+        return max(0.0, active_sum + queued_sum + tail)
+
+    def _sync_shared_budget_to_components(
+        self,
+        *,
+        propagate_degraded: bool = False,
+        force_live_degraded: bool = False,
+        restore_live_running: bool = False,
+    ) -> None:
+        eps_rem = max(0.0, self.shared_eps_remaining)
+        eps_suf = max(0.0, self.shared_eps_suffix)
+        degrade_live = not self.module_aborted and (
+            force_live_degraded or (propagate_degraded and eps_rem <= self.context.admitted.eps_wc)
+        )
+        restore_live = (
+            not self.module_aborted
+            and not degrade_live
+            and restore_live_running
+            and eps_rem > self.context.admitted.eps_wc
+        )
+        for cid, comp_state in list(self.components.items()):
+            next_state = comp_state.state
+            if degrade_live and cid in self.live_components and next_state == "RUNNING":
+                next_state = "DEGRADED"
+            elif restore_live and cid in self.live_components and next_state == "DEGRADED":
+                next_state = "RUNNING"
+            if (
+                comp_state.eps_remaining != eps_rem
+                or comp_state.eps_suffix != eps_suf
+                or comp_state.state != next_state
+            ):
+                self.components[cid] = replace(
+                    comp_state,
+                    state=next_state,
+                    eps_remaining=eps_rem,
+                    eps_suffix=eps_suf,
+                )
+
+    def _debit_shared_budget(self, debit: float) -> float:
+        if debit <= 0.0:
+            return 0.0
+        pre = max(0.0, self.shared_eps_remaining)
+        actual = min(debit, pre)
+        self.shared_eps_remaining = max(0.0, pre - actual)
+        self.accumulated_hazards += actual
+        return actual
+
+    def _component_w_cut(self, cid: int) -> int:
+        comp_state = self.components.get(cid)
+        if comp_state is not None:
+            return comp_state.w_cut
+        return self.resid_template.w_cut
+
+    def _eligible_live_components(self) -> tuple[int, ...]:
+        return tuple(
+            cid
+            for cid in sorted(self.live_components)
+            if self.components[cid].state in ("RUNNING", "DEGRADED", "FENCED")
+        )
+
+    def _trigger_module_fatal_abort(self, trigger_cid: int, cycle: int) -> None:
+        if self.module_aborted:
+            return
+        self.module_aborted = True
+        self.abort_cycle = cycle
+        if self.fence.has_pending_commit:
+            self.fence.abandon_scheduled_epoch()
+        self.fence_owner = None
+        self.fence_commit_pending_until = None
+        self.fence_commit_owner = None
+        self.fence_active_epoch_id = None
+        self._auth_commit_event = None
+        self.pending_epoch_requests.clear()
+        self.live_components.clear()
+        for queue in self.queues.values():
+            queue.clear()
+
+        eps_rem = max(0.0, self.shared_eps_remaining)
+        eps_suf = max(0.0, self.shared_eps_suffix)
+        for cid in sorted(self.components):
+            comp_state = self.components[cid]
+            if cid != trigger_cid and comp_state.state != "ABORTED":
+                self.effects.append(
+                    SimEffectRecord(
+                        cycle=cycle,
+                        component_id=cid,
+                        effect=(
+                            f"MODULE_FATAL_ABORT:trigger_comp={trigger_cid},"
+                            f"target_comp={cid},cycle={cycle}"
+                        ),
+                    )
+                )
+            self.components[cid] = replace(
+                comp_state,
+                state="ABORTED",
+                eps_remaining=eps_rem,
+                eps_suffix=eps_suf,
+                pending_delta=None,
+            )
+            self.retired_components.add(cid)
+
     def _initial_component(self, component_id: int) -> ComponentState:
         template = self.resid_template
-        eps_suffix = self.entry_suffix if self.entry_suffix is not None else 0.0
         return ComponentState(
             component_id=component_id,
-            state="RUNNING",
-            eps_remaining=self.module.budget.eps_max,
+            state="ABORTED" if self.module_aborted else "RUNNING",
+            eps_remaining=max(0.0, self.shared_eps_remaining),
             delta=(),
             residual_delta=(),
             active_template_id=template.id,
@@ -713,7 +871,7 @@ class _SimRuntime:
             p_cyc=template.p_cyc,
             w_cut=template.w_cut,
             t_dec_ns=template.t_dec_ns,
-            eps_suffix=eps_suffix,
+            eps_suffix=max(0.0, self.shared_eps_suffix),
             n_idle_cyc=0,
             d_buf_effective=self.module.admitted.D_buf_cyc,
             pending_delta=None,
@@ -735,6 +893,9 @@ class _SimRuntime:
             self.components[component_id] = self._initial_component(component_id)
             self.queues.setdefault(component_id, [])
         return self.components[component_id]
+
+    def _is_aborted(self) -> bool:
+        return self.module_aborted
 
     def _is_fence_busy(self) -> bool:
         return self.fence.state == "DRAINING" or self.fence_commit_pending_until is not None
@@ -761,7 +922,7 @@ class _SimRuntime:
 
     def _drain_queue(self, cycle: int, component_id: int) -> None:
         queue = self.queues.setdefault(component_id, [])
-        while queue:
+        while queue and not self.module_aborted:
             state = self.components[component_id]
             if state.state not in ("RUNNING", "DEGRADED"):
                 return
@@ -772,17 +933,24 @@ class _SimRuntime:
             drained_event = item if item.cycle == cycle else replace(item, cycle=cycle)
             if isinstance(drained_event, CommitSeamEvent):
                 applied = self._apply_component_event(cycle, drained_event)
-                if applied:
+                if applied and not self.module_aborted:
                     self._execute_commit_seam(cycle, drained_event)
                 continue
             self._apply_component_event(cycle, drained_event)
 
     def _apply_component_event(self, cycle: int, event: SimEvent) -> bool:
+        if self.module_aborted:
+            return False
         stamped_event = event if event.cycle == cycle else replace(event, cycle=cycle)
         component_id = int(getattr(stamped_event, "component_id", 0))
         if component_id not in self.components:
             self._ensure_component(component_id)
-        state = self.components[component_id]
+        state = replace(
+            self.components[component_id],
+            eps_remaining=max(0.0, self.shared_eps_remaining),
+            eps_suffix=max(0.0, self.shared_eps_suffix),
+        )
+        self.components[component_id] = state
         if (
             isinstance(stamped_event, EpochRequestEvent)
             and self._is_fence_busy()
@@ -836,20 +1004,59 @@ class _SimRuntime:
             )
             stamped_event = replace(stamped_event, epoch_id=resolved_epoch_id)
         previous_state = state.state
-        result = transition(state, stamped_event, self.context)
-        self._record_transition(cycle, component_id, result)
-        self.components[component_id] = result.state
+        pre_eps = max(0.0, self.shared_eps_remaining)
+        eval_state = state
+        restore_p_cyc = False
         if (
             isinstance(stamped_event, VerdictOntimeEvent)
             and previous_state in ("RUNNING", "DEGRADED", "FENCED")
-            and not result.queued_events
-            and not result.incidents
-            and result.state.state != "ABORTED"
+            and stamped_event.w <= state.w_cut
         ):
-            self._hazard_debited_components_in_cycle.add(component_id)
-        queue = self.queues.setdefault(component_id, [])
-        if result.queued_events:
-            queue.extend(result.queued_events)
+            if self._cycle_had_clean_ontime_debit:
+                self.effects.append(
+                    SimEffectRecord(
+                        cycle=cycle,
+                        component_id=component_id,
+                        effect="IGNORED_DUPLICATE_CYCLE_VERDICT",
+                    )
+                )
+                return False
+            eligible_now = self._eligible_live_components()
+            if eligible_now and component_id not in eligible_now:
+                self.effects.append(
+                    SimEffectRecord(
+                        cycle=cycle,
+                        component_id=component_id,
+                        effect="IGNORED_NONLIVE_CLEAN_VERDICT",
+                    )
+                )
+                return False
+            if eligible_now:
+                max_p_cyc = max(
+                    (self.components[cid].p_cyc for cid in eligible_now),
+                    default=state.p_cyc,
+                )
+            else:
+                max_p_cyc = max(
+                    (
+                        self.components[cid].p_cyc
+                        for cid in self._declared_components
+                        if cid in self.components and self.components[cid].state != "ABORTED"
+                    ),
+                    default=state.p_cyc,
+                )
+            if max_p_cyc > state.p_cyc:
+                eval_state = replace(state, p_cyc=max_p_cyc)
+                restore_p_cyc = True
+        result = transition(eval_state, stamped_event, self.context)
+        if restore_p_cyc and result.state.active_template_id == state.active_template_id:
+            result = replace(result, state=replace(result.state, p_cyc=state.p_cyc))
+        self._record_transition(cycle, component_id, result)
+        post_eps = max(0.0, result.state.eps_remaining)
+        delta = max(0.0, pre_eps - post_eps)
+        self.shared_eps_remaining = post_eps
+        self.accumulated_hazards += delta
+        self.components[component_id] = result.state
         if (
             isinstance(stamped_event, EpochCommitEvent)
             and stamped_event is self._auth_commit_event
@@ -871,6 +1078,38 @@ class _SimRuntime:
             self.fence_commit_owner = None
             self.fence_active_epoch_id = None
             self._auth_commit_event = None
+        if result.state.state == "ABORTED":
+            self._trigger_module_fatal_abort(component_id, cycle)
+            return False
+        late_fallback_triggered = not result.queued_events and any(
+            inc.kind == "LATE_VERDICT_FALLBACK" for inc in result.incidents
+        )
+        clean_ontime_debited = (
+            isinstance(stamped_event, VerdictOntimeEvent)
+            and previous_state in ("RUNNING", "DEGRADED", "FENCED")
+            and not result.queued_events
+            and not late_fallback_triggered
+        )
+        if clean_ontime_debited:
+            self._cycle_had_clean_ontime_debit = True
+        verdict_debited = (
+            isinstance(stamped_event, (VerdictOntimeEvent, VerdictLateEvent))
+            and previous_state in ("RUNNING", "DEGRADED", "FENCED")
+            and not result.queued_events
+        )
+        if verdict_debited:
+            self._cycle_had_verdict_debit = True
+            eligible_set = set(self._eligible_live_components())
+            for op_idx, op_res in self._active_ops.items():
+                if (
+                    not op_res.completed
+                    and op_idx not in self._ops_started_after_verdict_in_cycle
+                    and self.planned[op_idx].component_id in eligible_set
+                ):
+                    self._cycle_advance_op_indices.add(op_idx)
+        queue = self.queues.setdefault(component_id, [])
+        if result.queued_events:
+            queue.extend(result.queued_events)
         if (
             isinstance(stamped_event, EpochRequestEvent)
             and result.state.state == "FENCED"
@@ -880,17 +1119,28 @@ class _SimRuntime:
             self.fence.request_epoch(cycle, stamped_event.open_windows)
             self.fence_owner = component_id
             self.fence_active_epoch_id = stamped_event.epoch_id
+        self._sync_shared_budget_to_components(
+            propagate_degraded=True,
+            force_live_degraded=late_fallback_triggered,
+            restore_live_running=(clean_ontime_debited and result.state.state == "RUNNING"),
+        )
         self._sync_component_lifecycle(component_id)
         return previous_state != "ABORTED" and not bool(result.queued_events)
 
     def _handle_component_event(self, cycle: int, event: SimEvent) -> None:
         self._apply_component_event(cycle, event)
+        if self._is_aborted():
+            return
         component_id = int(getattr(event, "component_id", 0))
-        if self.components[component_id].state in ("RUNNING", "DEGRADED") and self.queues.get(
-            component_id
+        comp_state = self.components.get(component_id)
+        if (
+            comp_state is not None
+            and comp_state.state in ("RUNNING", "DEGRADED")
+            and self.queues.get(component_id)
         ):
             self._drain_queue(cycle, component_id)
-        self._dispatch_next_pending_epoch(cycle)
+        if not self._is_aborted():
+            self._dispatch_next_pending_epoch(cycle)
 
     def _record_guard_from_error(self, cycle: int, exc: LtcError) -> bool:
         recorded = False
@@ -978,7 +1228,7 @@ class _SimRuntime:
 
     def _sync_component_lifecycle(self, component_id: int) -> None:
         state = self.components[component_id]
-        if state.state == "ABORTED":
+        if state.state == "ABORTED" or self.module_aborted:
             self.live_components.discard(component_id)
             self.retired_components.add(component_id)
             return
@@ -986,17 +1236,23 @@ class _SimRuntime:
             return
         unstarted = self.unstarted_ops_by_comp.get(component_id, 0)
         queued = bool(self.queues.get(component_id))
-        reserve = self.active_op_reserves.get(component_id)
-        active_incomplete = reserve is not None and not reserve.completed
+        active_incomplete = any(
+            not res.completed
+            for op_idx, res in self._active_ops.items()
+            if self.planned[op_idx].component_id == component_id
+        )
+        if not active_incomplete:
+            adhoc = self._adhoc_active_reserves.get(component_id)
+            active_incomplete = adhoc is not None and not adhoc.completed
         if unstarted == 0 and not queued and not active_incomplete:
             self.live_components.discard(component_id)
             self.retired_components.add(component_id)
-            if state.eps_suffix != 0.0:
-                self.components[component_id] = replace(state, eps_suffix=0.0)
         elif component_id not in self.retired_components:
             self.live_components.add(component_id)
 
     def _has_outstanding_work(self) -> bool:
+        if self.module_aborted:
+            return False
         for cid, state in self.components.items():
             if state.state == "ABORTED":
                 continue
@@ -1004,8 +1260,14 @@ class _SimRuntime:
                 return True
             if self.queues.get(cid):
                 return True
-            reserve = self.active_op_reserves.get(cid)
-            if reserve is not None and not reserve.completed:
+            if any(
+                not res.completed
+                for op_idx, res in self._active_ops.items()
+                if self.planned[op_idx].component_id == cid
+            ):
+                return True
+            adhoc = self._adhoc_active_reserves.get(cid)
+            if adhoc is not None and not adhoc.completed:
                 return True
         return False
 
@@ -1016,14 +1278,21 @@ class _SimRuntime:
         replay_floor: int = 0,
     ) -> dict[str, JsonValue]:
         incomplete_list: list[JsonValue] = []
+        shared_suf = max(0.0, self.shared_eps_suffix)
         for cid in sorted(self.components):
             state = self.components[cid]
             if state.state == "ABORTED":
                 continue
             unstarted = self.unstarted_ops_by_comp.get(cid, 0)
             queued = len(self.queues.get(cid, ()))
-            reserve = self.active_op_reserves.get(cid)
-            active_incomplete = reserve is not None and not reserve.completed
+            active_incomplete = any(
+                not res.completed
+                for op_idx, res in self._active_ops.items()
+                if self.planned[op_idx].component_id == cid
+            )
+            if not active_incomplete:
+                adhoc = self._adhoc_active_reserves.get(cid)
+                active_incomplete = adhoc is not None and not adhoc.completed
             unresolved = state.state in ("REROUTING", "RESETTING", "FENCED")
             if unstarted > 0 or queued > 0 or active_incomplete or unresolved:
                 incomplete_list.append(
@@ -1033,7 +1302,7 @@ class _SimRuntime:
                         "unstarted_ops": unstarted,
                         "queued_items": queued,
                         "active_op_incomplete": active_incomplete,
-                        "eps_suffix": max(0.0, float(state.eps_suffix)),
+                        "eps_suffix": shared_suf,
                     }
                 )
         trace_incomplete = bool(replay_floor > 0 and self.total_cycles < replay_floor)
@@ -1048,23 +1317,24 @@ class _SimRuntime:
         }
 
     def _execute_op_start(self, cycle: int, op: _PlannedOp) -> None:
+        if self.module_aborted:
+            return
         state = self._ensure_component(op.component_id)
         if state.state == "ABORTED":
             self._sync_component_lifecycle(op.component_id)
             return
+        first_start = op.component_id not in self.started_components
         if op.component_id not in self.retired_components:
             self.started_components.add(op.component_id)
         remaining_ops = self.unstarted_ops_by_comp.get(op.component_id, 0)
         if remaining_ops > 0:
             self.unstarted_ops_by_comp[op.component_id] = remaining_ops - 1
-        # Any VerdictOntimeEvent earlier in the same cycle ran before this op started.
-        self._hazard_debited_components_in_cycle.discard(op.component_id)
+
         downstream = max(
             0.0,
             op.eps_suffix - (float(op.latency_cyc) * self.resid_p_cyc + op.error_cost),
         )
-        live_suffix = max(downstream, op.eps_suffix - op.error_cost)
-        self.active_op_reserves[op.component_id] = _ActiveOpReserve(
+        reserve = _ActiveOpReserve(
             op_eps_suffix=op.eps_suffix,
             error_cost=op.error_cost,
             latency_cyc=op.latency_cyc,
@@ -1072,14 +1342,39 @@ class _SimRuntime:
             elapsed_cyc=0,
             completed=op.latency_cyc <= 0,
         )
-        updated = state
-        if live_suffix != updated.eps_suffix:
-            updated = replace(updated, eps_suffix=live_suffix)
+        if 0 <= op.op_index < len(self.planned):
+            if self._cycle_had_verdict_debit:
+                self._ops_started_after_verdict_in_cycle.add(op.op_index)
+            self._op_status[op.op_index] = "COMPLETED" if op.latency_cyc <= 0 else "ACTIVE"
+            if op.latency_cyc > 0:
+                self._active_ops[op.op_index] = reserve
+                self.active_op_reserves[op.component_id] = reserve
+            self.shared_eps_suffix = self._compute_shared_eps_suffix()
+        else:
+            if state.eps_remaining < self.shared_eps_remaining:
+                self.shared_eps_remaining = max(0.0, state.eps_remaining)
+            self._adhoc_active_reserves[op.component_id] = reserve
+            self.active_op_reserves[op.component_id] = reserve
+            self.shared_eps_suffix = max(downstream, op.eps_suffix - op.error_cost)
+
         if op.error_cost > 0.0:
-            new_eps = max(0.0, updated.eps_remaining - op.error_cost)
-            updated = replace(updated, eps_remaining=new_eps)
+            self._debit_shared_budget(op.error_cost)
+
+        updated = replace(
+            self.components[op.component_id],
+            eps_remaining=max(0.0, self.shared_eps_remaining),
+            eps_suffix=max(0.0, self.shared_eps_suffix),
+        )
+        if (
+            first_start
+            and updated.state == "RUNNING"
+            and self.shared_eps_remaining <= self.context.admitted.eps_wc
+        ):
+            updated = replace(updated, state="DEGRADED")
         self.components[op.component_id] = updated
-        if updated.eps_remaining <= updated.eps_suffix:
+        self._sync_shared_budget_to_components(propagate_degraded=True)
+
+        if self.shared_eps_remaining <= self.shared_eps_suffix:
             self._handle_component_event(
                 cycle,
                 HeadroomExhaustedEvent(cycle=cycle, component_id=op.component_id),
@@ -1088,51 +1383,46 @@ class _SimRuntime:
         self._sync_component_lifecycle(op.component_id)
 
     def _advance_post_cycle_reserves(self) -> None:
-        # Decrement active-op suffix reserves in static r_cyc_resid units to match V6;
-        # if a defect/reroute transitions state.p_cyc above resid_template.p_cyc,
-        # runtime debits outpace decay and shrink headroom conservatively.
-        for comp_id, reserve in list(self.active_op_reserves.items()):
-            state = self.components[comp_id]
-            if state.state == "ABORTED":
-                self._sync_component_lifecycle(comp_id)
-                continue
-            unstarted = self.unstarted_ops_by_comp.get(comp_id, 0)
-            if reserve.completed:
-                target = 0.0 if unstarted == 0 else reserve.downstream_suffix
-                if state.eps_suffix != target:
-                    self.components[comp_id] = replace(state, eps_suffix=target)
-                self._sync_component_lifecycle(comp_id)
-                continue
-            if comp_id not in self._hazard_debited_components_in_cycle:
+        if self.module_aborted:
+            return
+        for op_idx in sorted(self._cycle_advance_op_indices):
+            reserve = self._active_ops.get(op_idx)
+            if reserve is None or reserve.completed:
                 continue
             new_elapsed = reserve.elapsed_cyc + 1
             completed = new_elapsed >= reserve.latency_cyc
-            if completed and unstarted == 0:
-                live_suffix = 0.0
-            elif completed:
-                live_suffix = reserve.downstream_suffix
-            else:
-                live_suffix = max(
-                    reserve.downstream_suffix,
-                    reserve.op_eps_suffix
-                    - reserve.error_cost
-                    - float(new_elapsed) * self.resid_p_cyc,
-                )
-            self.active_op_reserves[comp_id] = replace(
+            updated_reserve = replace(
                 reserve,
                 elapsed_cyc=new_elapsed,
                 completed=completed,
             )
-            if state.eps_suffix != live_suffix:
-                self.components[comp_id] = replace(state, eps_suffix=live_suffix)
-            self._sync_component_lifecycle(comp_id)
+            if completed:
+                self._op_status[op_idx] = "COMPLETED"
+                del self._active_ops[op_idx]
+            else:
+                self._active_ops[op_idx] = updated_reserve
+            cid = self.planned[op_idx].component_id
+            if cid in self.active_op_reserves:
+                self.active_op_reserves[cid] = updated_reserve
+
+        if self._active_ops or self.planned:
+            self.shared_eps_suffix = self._compute_shared_eps_suffix()
+        for cid in sorted(self.components):
+            self._sync_component_lifecycle(cid)
+        self._sync_shared_budget_to_components(propagate_degraded=False)
 
     def _apply_op_start(self, cycle: int, op: _PlannedOp) -> None:
+        if self.module_aborted:
+            return
         state = self._ensure_component(op.component_id)
         if state.state == "ABORTED":
             return
         queue = self.queues.setdefault(op.component_id, [])
         if state.state in ("FENCED", "REROUTING", "RESETTING") or queue:
+            if 0 <= op.op_index < len(self.planned):
+                self._op_status[op.op_index] = "QUEUED"
+                self.shared_eps_suffix = self._compute_shared_eps_suffix()
+                self._sync_shared_budget_to_components(propagate_degraded=False)
             queue.append(_PlannedOpStartEvent(cycle=cycle, component_id=op.component_id, op=op))
             self.effects.append(
                 SimEffectRecord(
@@ -1145,7 +1435,7 @@ class _SimRuntime:
         self._execute_op_start(cycle, op)
 
     def _schedule_cycle_cycle(self, cycle: int, op_cursor: int) -> int:
-        while op_cursor < len(self.planned):
+        while op_cursor < len(self.planned) and not self.module_aborted:
             if self.planned_start_cycles[op_cursor] != cycle:
                 break
             self._apply_op_start(cycle, self.planned[op_cursor])
@@ -1153,15 +1443,23 @@ class _SimRuntime:
         return op_cursor
 
     def _schedule_auto_events(self, cycle: int) -> None:
-        for comp_id in sorted(self.live_components):
-            state = self.components[comp_id]
-            if state.state in ("RUNNING", "DEGRADED", "FENCED"):
+        if self.module_aborted:
+            return
+        eligible = self._eligible_live_components()
+        if eligible:
+            eligible_set = set(eligible)
+            has_explicit_clean_eligible = any(
+                ev.component_id in eligible_set and ev.w <= self._component_w_cut(ev.component_id)
+                for ev in self._explicit_ontime_events_by_cycle.get(cycle, ())
+            )
+            if not has_explicit_clean_eligible:
+                owner_cid = max(eligible, key=lambda cid: (self.components[cid].p_cyc, -cid))
                 self.scheduler.schedule_event(
                     cycle,
                     VerdictOntimeEvent(
                         cycle=cycle,
-                        component_id=comp_id,
-                        delta=state.delta,
+                        component_id=owner_cid,
+                        delta=self.components[owner_cid].delta,
                         w=0,
                     ),
                 )
@@ -1172,6 +1470,25 @@ class _SimRuntime:
         ):
             self.scheduler.schedule_event(cycle, BufferTickEvent(cycle=cycle))
 
+    def _validate_stress_component_ids(
+        self,
+        stress_events: tuple[ScheduledStressEvent, ...],
+    ) -> None:
+        for stress_item in stress_events:
+            ev = stress_item.event
+            if isinstance(ev, (HeraldEvent, BufferTickEvent)):
+                continue
+            comp_id = ev.component_id
+            if isinstance(comp_id, bool) or not isinstance(comp_id, int):
+                raise ValueError(
+                    f"stress_events component_id must be a plain integer, got {comp_id!r}"
+                )
+            if comp_id not in self._declared_components:
+                raise ValueError(
+                    f"stress_events targets undeclared component_id={comp_id}; "
+                    f"admitted planned components={sorted(self._declared_components)}"
+                )
+
     def run(
         self,
         stress_events: tuple[ScheduledStressEvent, ...],
@@ -1179,7 +1496,13 @@ class _SimRuntime:
         *,
         min_replay_cycles: int | None = None,
     ) -> None:
+        self._validate_stress_component_ids(stress_events)
+        self._explicit_ontime_events_by_cycle.clear()
         for stress_item in stress_events:
+            if isinstance(stress_item.event, VerdictOntimeEvent):
+                self._explicit_ontime_events_by_cycle.setdefault(stress_item.cycle, []).append(
+                    stress_item.event
+                )
             self.scheduler.schedule_event(stress_item.cycle, stress_item.event)
         max_stress_cycle = max((item.cycle for item in stress_events), default=0)
         epoch_requests = sum(
@@ -1208,15 +1531,26 @@ class _SimRuntime:
         cycle = 0
         finished = False
         while cycle < limit:
-            self._hazard_debited_components_in_cycle.clear()
+            self._cycle_advance_op_indices.clear()
+            self._ops_started_after_verdict_in_cycle.clear()
+            self._cycle_had_verdict_debit = False
+            self._cycle_had_clean_ontime_debit = False
             op_cursor = self._schedule_cycle_cycle(cycle, op_cursor)
+            if self._is_aborted():
+                self.total_cycles = cycle + 1
+                finished = True
+                break
             self._schedule_auto_events(cycle)
             self._dispatch_next_pending_epoch(cycle)
-            while True:
+            while not self._is_aborted():
                 batch = self.scheduler.pop_batch_at_cycle(cycle)
                 if batch:
                     for scheduled_event in batch:
                         self._process_event(cycle, scheduled_event.event)
+                        if self._is_aborted():
+                            break
+                    if self._is_aborted():
+                        break
                     self._poll_fence(cycle)
                     self._poll_merges(cycle)
                     continue
@@ -1225,9 +1559,11 @@ class _SimRuntime:
                 if self.scheduler.peek_cycle() == cycle:
                     continue
                 break
+            if self._is_aborted():
+                self.total_cycles = cycle + 1
+                finished = True
+                break
             self._advance_post_cycle_reserves()
-            for comp_id in sorted(self.components):
-                self._sync_component_lifecycle(comp_id)
             self.total_cycles = cycle + 1
             all_aborted = all(state.state == "ABORTED" for state in self.components.values())
             has_unresolved = any(
@@ -1251,12 +1587,16 @@ class _SimRuntime:
                 break
             cycle += 1
 
-        has_remaining_unresolved = any(
-            state.state in ("REROUTING", "RESETTING", "FENCED")
-            for state in self.components.values()
+        has_remaining_unresolved = (
+            False
+            if self.module_aborted
+            else any(
+                state.state in ("REROUTING", "RESETTING", "FENCED")
+                for state in self.components.values()
+            )
         )
         still_outstanding = self._has_outstanding_work()
-        still_busy = (
+        still_busy = not self.module_aborted and (
             still_outstanding
             or has_remaining_unresolved
             or self._is_fence_busy()
@@ -1311,16 +1651,22 @@ class _SimRuntime:
                 )
 
     def build_result(self, witness_map: Mapping[str, object]) -> SimulationResult:
-        final_states = tuple(self.components[cid] for cid in sorted(self.components))
-        eps_final = min((state.eps_remaining for state in final_states), default=0.0)
-        if eps_final < 0.0:
-            eps_final = 0.0
-        accumulated = max(0.0, float(self.module.budget.eps_max) - eps_final)
+        eps_final = max(0.0, self.shared_eps_remaining)
+        eps_suf = max(0.0, self.shared_eps_suffix)
+        final_states = tuple(
+            replace(
+                self.components[cid],
+                eps_remaining=eps_final,
+                eps_suffix=eps_suf,
+            )
+            for cid in sorted(self.components)
+        )
+        accumulated = max(0.0, self.accumulated_hazards)
         tier4_abort = any(state.state == "ABORTED" for state in final_states)
         verdict = "PASS"
         if self.guard_violations or self.truncated:
             verdict = "FAIL"
-        elif tier4_abort:
+        elif self.module_aborted or tier4_abort:
             verdict = "ABORTED"
         witness_hash_obj = witness_map.get("witness_hash")
         witness_hash = (
