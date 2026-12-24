@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import Literal
 
@@ -340,6 +341,8 @@ class SimulationResult:
     live_buffer_slots: tuple[BufferSlot, ...] = ()
     witness_verified: bool = False
     qir_verified: bool = False
+    truncated: bool = False
+    horizon_cap_exceeded: dict[str, JsonValue] | None = None
 
     def final_component_state(self, component_id: int) -> ComponentStateName:
         for comp in self.final_component_states:
@@ -439,4 +442,8 @@ class SimulationResult:
                 }
                 for slot in self.live_buffer_slots
             ]
+        if self.truncated:
+            payload["truncated"] = True
+            if self.horizon_cap_exceeded is not None:
+                payload["horizon_cap_exceeded"] = copy.deepcopy(self.horizon_cap_exceeded)
         return payload

@@ -824,6 +824,7 @@ def replay_zenodo_slice(
             config=sim_cfg,
             stress_events=round_events,
             max_cycles=max_cycles,
+            _replay_min_cycles=len(shot.round_weights),
         )
         audit = sim_result.to_audit_log()
         schema_diag: Diagnostic | None = validate_sim_audit_log_schema(audit)

@@ -526,7 +526,10 @@ def test_m5b_sim_unresolved_state_fails_closed() -> None:
         ],
     )
     assert stuck_reroute.verdict == "FAIL"
-    assert stuck_reroute.total_cycles == 72
+    assert stuck_reroute.truncated is True
+    assert stuck_reroute.horizon_cap_exceeded is not None
+    assert stuck_reroute.horizon_cap_exceeded["reason"] == "HORIZON_CAP_EXCEEDED"
+    assert stuck_reroute.total_cycles > 72
     assert stuck_reroute.final_component_states[0].state == "REROUTING"
     assert stuck_reroute.final_component_states[0].d_buf_effective == 14
 
@@ -547,18 +550,38 @@ def test_m5b_sim_unresolved_state_fails_closed() -> None:
         ],
     )
     assert stuck_reset.verdict == "FAIL"
-    assert stuck_reset.total_cycles == 72
+    assert stuck_reset.truncated is True
+    assert stuck_reset.horizon_cap_exceeded is not None
+    assert stuck_reset.horizon_cap_exceeded["reason"] == "HORIZON_CAP_EXCEEDED"
+    assert stuck_reset.total_cycles > 72
     assert stuck_reset.final_component_states[0].state == "RESETTING"
 
-    late_stuck_reroute = simulate(
+    # Under ADR-017, stress events scheduled strictly after program retirement (cycle 80 > 72)
+    # do NOT extend execution cleanly past program retirement.
+    post_retire_event = simulate(
         mlir_text,
         witness_text,
         stress_events=[
             (80, DefectEvent(cycle=80, component_id=0, delta_new=(1,), fault_class="data"))
         ],
     )
+    assert post_retire_event.verdict == "PASS"
+    assert post_retire_event.truncated is False
+    assert post_retire_event.total_cycles == 72
+    assert post_retire_event.final_component_states[0].state == "RUNNING"
+
+    # A defect arriving during a live cycle (cycle 70 < 72) without completion hits hard cap and FAILS.
+    late_stuck_reroute = simulate(
+        mlir_text,
+        witness_text,
+        stress_events=[
+            (70, DefectEvent(cycle=70, component_id=0, delta_new=(1,), fault_class="data"))
+        ],
+    )
     assert late_stuck_reroute.verdict == "FAIL"
-    assert late_stuck_reroute.total_cycles == 81
+    assert late_stuck_reroute.truncated is True
+    assert late_stuck_reroute.horizon_cap_exceeded is not None
+    assert late_stuck_reroute.total_cycles > 72
     assert late_stuck_reroute.final_component_states[0].state == "REROUTING"
 
     completed_reset = simulate(

@@ -121,9 +121,10 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 ## Deferred to v1.1 / v2.0 (With `qSink`)
 
 - Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation (coupled with `qSink` multi-block code sinking).
-- Discrete-event horizon and idle-component accounting (`v0.1.1` Track 1 audit item 3.2):
-  - A queued op draining after `FENCED` / `REROUTING` / `RESETTING` that finishes past global `planned_end_cycle` stops receiving auto `VerdictOntimeEvent`s and returns `PASS` with a nonzero trailing `eps_suffix`.
-  - Idle components (`before` their first op or `between` ops) still receive auto `VerdictOntimeEvent` debits across cycles `< planned_end_cycle` while holding their initial/downstream `eps_suffix`.
+- Discrete-event horizon and idle-component accounting (`v0.1.1` Track 1 audit item 3.2 — **resolved on `feat/v020-adr017-scheduler` per `ADR-017`**):
+  - [x] Dynamic drain horizon continues advancing auto `VerdictOntimeEvent`s past `planned_end_cycle` while queued/paused ops drain to `eps_suffix == 0.0`, failing closed (`truncated = True`, `verdict = "FAIL"`, `HORIZON_CAP_EXCEEDED`) if the deterministic cycle cap is exhausted.
+  - [x] Live-component idle-window debits begin at each component's first `_execute_op_start`, continue across inter-op and `FENCED` gaps while live, and end permanently at retirement (`unstarted == 0`, no queued ops, active op `completed == True`) or `ABORTED`.
+- Cross-component error-budget reconciliation (**`ADR-018`**, deferred): reconcile the static verifier's single module-global `eps_max` and global backward DAG `eps_suffix` with `_SimRuntime`'s independent per-component `eps_remaining` pools (plus optional static inter-op idle-gap reservation) before making multi-component FTQC error-budget claims.
 
 ---
 
