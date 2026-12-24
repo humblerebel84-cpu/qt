@@ -25,9 +25,11 @@ from qt_ltc.core.model import (
     TemplateEntry,
 )
 from qt_ltc.sim import (
+    BufferTickEvent,
     DefectEvent,
     EpochRequestEvent,
     HeavyTailLatencyModel,
+    HeraldEvent,
     ProfileMismatchEvent,
     RerouteCompleteEvent,
     ResetCompleteEvent,
@@ -707,10 +709,11 @@ def test_adr018_lock3_single_cycle_debit_max_p_cyc_owner_and_replay_dedup() -> N
         mod_dyn.profile.t_solve_wc_ns + mod_dyn.profile.tau_se_ns - 1
     ) // mod_dyn.profile.tau_se_ns
     expected_reroute = float(mod_dyn.profile.n_detect_cyc + solve_cyc + 5) * (10.0 * p_base)
-    # Cycles 0..4 pay 10*p_base (5 ticks), cycles 5..6 pay 10*p_degraded once/cycle while both
-    # cid=0 and cid=1 are live (2 ticks), and cycles 7..10 pay 10*p_base (4 ticks).
+    # Cycles 0..3 pay 10*p_base (4 ticks); cycle 4 switches cid=1 to p_degraded via RerouteComplete(4)
+    # before VerdictOntime(4), so cycles 4..6 pay 10*p_degraded once/cycle (3 ticks), and cycles
+    # 7..10 pay 10*p_base (4 ticks).
     expected_total = (
-        (5.0 * 10.0 * p_base) + (2.0 * 10.0 * p_degraded) + (4.0 * 10.0 * p_base) + expected_reroute
+        (4.0 * 10.0 * p_base) + (3.0 * 10.0 * p_degraded) + (4.0 * 10.0 * p_base) + expected_reroute
     )
     assert dyn_res.accumulated_hazards == pytest.approx(expected_total, abs=1e-12)
 
@@ -733,7 +736,7 @@ def test_adr018_lock3_single_cycle_debit_max_p_cyc_owner_and_replay_dedup() -> N
         p_cyc=p_base,
         d_eps_drop=5.0e-4,
         w_cut=10,
-        eps_max=0.0025,
+        eps_max=0.0024,
         active_patches=1,
     )
     zero_tail = HeavyTailLatencyModel(
@@ -943,3 +946,454 @@ def test_adr018_multicomponent_determinism() -> None:
     assert r1.verdict == r2.verdict == "PASS"
     assert canonicalize_jcs(r1.to_audit_log()) == canonicalize_jcs(r2.to_audit_log())
     assert sha256_jcs(r1.to_audit_log()) == sha256_jcs(r2.to_audit_log())
+
+
+def test_adr018_explicit_overweight_ontime_parity_with_late() -> None:
+    """Finding 3.1: explicit overweight VerdictOntimeEvent matches VerdictLateEvent identically."""
+    p_cyc = 1.0e-4
+    d_eps_drop = 5.0e-4
+    mlir_text, wit_text = _stamp_custom_program(
+        [(0, 4, 0.0)],
+        p_cyc=p_cyc,
+        d_eps_drop=d_eps_drop,
+        w_cut=10,
+        eps_max=0.05,
+        active_patches=1,
+    )
+    clean = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(0, VerdictOntimeEvent(cycle=0, component_id=0, delta=(), w=0))],
+        max_cycles=4,
+    )
+    late = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(0, VerdictLateEvent(cycle=0, component_id=0, delta=(), w=11))],
+        max_cycles=4,
+    )
+    overweight_ontime = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(0, VerdictOntimeEvent(cycle=0, component_id=0, delta=(), w=11))],
+        max_cycles=4,
+    )
+    assert clean.verdict == "PASS"
+    assert clean.total_cycles == 4
+    assert clean.accumulated_hazards == pytest.approx(4.0 * p_cyc, abs=1e-15)
+
+    assert late.verdict == "PASS"
+    assert late.total_cycles == 4
+    assert late.truncated is False
+    assert late.accumulated_hazards == pytest.approx(4.0 * p_cyc + d_eps_drop, abs=1e-15)
+
+    assert overweight_ontime.verdict == "PASS"
+    assert overweight_ontime.truncated is False
+    assert overweight_ontime.total_cycles == 4
+    assert overweight_ontime.accumulated_hazards == pytest.approx(
+        late.accumulated_hazards, abs=1e-15
+    )
+    assert len(overweight_ontime.incidents) == 1
+    assert overweight_ontime.incidents[0].kind == "LATE_VERDICT_FALLBACK"
+
+    # Also verify multi-component overweight VerdictOntimeEvent advances both live components cleanly.
+    mc_mlir, mc_wit = _stamp_custom_program(
+        [(0, 2, 0.0), (1, 4, 0.0), (0, 2, 0.0)],
+        p_cyc=p_cyc,
+        d_eps_drop=d_eps_drop,
+        w_cut=10,
+        eps_max=0.05,
+        active_patches=1,
+    )
+    mc_late = simulate(
+        mc_mlir,
+        mc_wit,
+        stress_events=[(3, VerdictLateEvent(cycle=3, component_id=1, delta=(), w=11))],
+    )
+    mc_overweight = simulate(
+        mc_mlir,
+        mc_wit,
+        stress_events=[(3, VerdictOntimeEvent(cycle=3, component_id=1, delta=(), w=11))],
+    )
+    assert mc_overweight.verdict == "PASS"
+    assert mc_overweight.total_cycles == mc_late.total_cycles == 8
+    assert mc_overweight.accumulated_hazards == pytest.approx(
+        mc_late.accumulated_hazards, abs=1e-15
+    )
+    assert mc_overweight.eps_remaining_final == pytest.approx(
+        mc_late.eps_remaining_final, abs=1e-15
+    )
+
+
+def test_adr018_explicit_ontime_low_p_cyc_charges_chip_max() -> None:
+    """Finding 3.2: explicit clean VerdictOntimeEvent on low-p_cyc peer still charges max(p_cyc)."""
+    p_base = 1.0e-4
+    p_degraded = 4.0e-4
+    extra = (
+        TemplateEntry(
+            id=1,
+            kind="bulk_1_data",
+            d_eff=4,
+            w_cut=8,
+            p_cyc=p_degraded,
+            d_eps_drop=2.0e-4,
+            t_dec_ns=3000,
+        ),
+    )
+    mlir_dyn, wit_dyn = _stamp_custom_program(
+        [(0, 2, 0.0), (1, 5, 0.0), (0, 4, 0.0)],
+        p_cyc=p_base,
+        d_eps_drop=2.0e-4,
+        eps_max=0.05,
+        active_patches=10,
+        reroute_mode="deform_in_place",
+        extra_templates=extra,
+    )
+    base_events: list[tuple[int, SimEvent]] = [
+        (3, DefectEvent(cycle=3, component_id=1, delta_new=(1,), fault_class="data")),
+        (4, RerouteCompleteEvent(cycle=4, component_id=1)),
+    ]
+    auto_res = simulate(mlir_dyn, wit_dyn, stress_events=base_events)
+    override_low_res = simulate(
+        mlir_dyn,
+        wit_dyn,
+        stress_events=[
+            *base_events,
+            (5, VerdictOntimeEvent(cycle=5, component_id=0, delta=(), w=0)),
+        ],
+    )
+    assert override_low_res.verdict == "PASS"
+    assert override_low_res.total_cycles == auto_res.total_cycles == 11
+    assert override_low_res.accumulated_hazards == pytest.approx(
+        auto_res.accumulated_hazards, abs=1e-12
+    )
+    assert override_low_res.eps_remaining_final == pytest.approx(
+        auto_res.eps_remaining_final, abs=1e-12
+    )
+
+    # Headroom boundary check: at cycle 5, cid=0 p_cyc*10=0.001 leaves headroom > suffix,
+    # while chip max p_degraded*10=0.004 crosses suffix -> MUST abort with HEADROOM_EXHAUSTED.
+    # Spend through cycle 4 = 4*0.001 + 0.013 (reroute) + 0.004 (cycle 4) = 0.021.
+    # Pick eps_max = 0.030 -> rem at cycle 5 start = 0.009; active_suffix = (2+4)*0.001 = 0.006;
+    # 0.009 - 0.001 = 0.008 > 0.006, while 0.009 - 0.004 = 0.005 <= 0.006 -> triggers HEADROOM_EXHAUSTED!
+    mlir_tight, wit_tight = _stamp_custom_program(
+        [(0, 2, 0.0), (1, 5, 0.0), (0, 4, 0.0)],
+        p_cyc=p_base,
+        d_eps_drop=2.0e-4,
+        eps_max=0.030,
+        active_patches=10,
+        reroute_mode="deform_in_place",
+        extra_templates=extra,
+    )
+    tight_override = simulate(
+        mlir_tight,
+        wit_tight,
+        stress_events=[
+            *base_events,
+            (5, VerdictOntimeEvent(cycle=5, component_id=0, delta=(), w=0)),
+        ],
+    )
+    assert tight_override.verdict == "ABORTED"
+    assert tight_override.total_cycles == 6
+    assert tight_override.incidents[0].kind == "HEADROOM_EXHAUSTED"
+    assert tight_override.incidents[0].component_id == 0
+
+
+def test_adr018_explicit_ontime_on_paused_component_does_not_suppress_auto() -> None:
+    """Finding 3.2: paused/queued explicit VerdictOntimeEvent does not starve live peer cycle debit."""
+    p_cyc = 1.0e-4
+    mlir_text, wit_text = _stamp_custom_program(
+        [(0, 3, 0.0), (1, 4, 0.0), (0, 2, 0.0)],
+        p_cyc=p_cyc,
+        eps_max=0.05,
+        active_patches=1,
+    )
+    # Schedule: op0(cid=0) cycles 0..2, op1(cid=1) cycles 3..6, op2(cid=0) planned at cycle 7.
+    # Defect on cid=0 at cycle 4 puts cid=0 into REROUTING during cycle 5 while cid=1 is RUNNING!
+    # Explicit VerdictOntimeEvent targeting paused cid=0 at cycle 5 queues onto cid=0, so auto
+    # VerdictOntimeEvent STILL fires for eligible cid=1 at cycle 5.
+    res = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[
+            (4, DefectEvent(cycle=4, component_id=0, delta_new=(1,), fault_class="data")),
+            (5, VerdictOntimeEvent(cycle=5, component_id=0, delta=(), w=0)),
+            (6, RerouteCompleteEvent(cycle=6, component_id=0)),
+        ],
+    )
+    assert res.verdict == "PASS"
+    assert res.truncated is False
+    # Check cycle 5 still advanced op1 cleanly inside 4..6 so cid=1 finishes by cycle 7:
+    # mid-check right after cycle 5 (max_cycles=6) shows cycle 5 paid at least 1 cycle hazard
+    # and op1 advanced all 3 cycles (cycles 3, 4, 5 -> 1 cycle left + 2 cycles op2 = 3*p_cyc).
+    mid = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[
+            (4, DefectEvent(cycle=4, component_id=0, delta_new=(1,), fault_class="data")),
+            (5, VerdictOntimeEvent(cycle=5, component_id=0, delta=(), w=0)),
+        ],
+        max_cycles=6,
+    )
+    assert mid.eps_remaining_final == pytest.approx(0.05 - 6.0 * p_cyc, abs=1e-15)
+    assert mid.final_component_states[0].eps_suffix == pytest.approx(3.0 * p_cyc, abs=1e-15)
+
+
+def test_adr018_same_cycle_late_above_eps_wc_keeps_live_states_symmetric() -> None:
+    """Finding 3.3: same-cycle late fallback + clean auto ontime above eps_wc keeps live peers symmetric."""
+    p_cyc = 1.0e-4
+    mlir_text, wit_text = _stamp_custom_program(
+        [(0, 3, 0.0), (1, 5, 0.0), (0, 4, 0.0)],
+        p_cyc=p_cyc,
+        d_eps_drop=2.0e-4,
+        w_cut=10,
+        eps_max=0.05,
+        active_patches=1,
+    )
+    # At cycle 5 (max_cycles=6 truncation check), both cid=0 and cid=1 are live and shared_eps_remaining >> eps_wc.
+    # VerdictLateEvent(5) debits 2e-4 and auto VerdictOntimeEvent(5) cleanly restores RUNNING
+    # symmetrically across both live components instead of leaving mixed ['RUNNING', 'DEGRADED'].
+    mid = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(5, VerdictLateEvent(cycle=5, component_id=0, delta=(), w=21))],
+        max_cycles=6,
+    )
+    assert mid.truncated is True
+    assert mid.verdict == "FAIL"
+    assert [s.state for s in mid.final_component_states] == ["RUNNING", "RUNNING"]
+    assert mid.accumulated_hazards == pytest.approx(6.0 * p_cyc + 2.0e-4, abs=1e-15)
+
+    # Full un-truncated completion with late burst at cycle 5 while above eps_wc also ends PASS & symmetric.
+    full = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(5, VerdictLateEvent(cycle=5, component_id=0, delta=(), w=21))],
+    )
+    assert full.verdict == "PASS"
+    assert [s.state for s in full.final_component_states] == ["RUNNING", "RUNNING"]
+    assert full.accumulated_hazards == pytest.approx(12.0 * p_cyc + 2.0e-4, abs=1e-15)
+
+
+def test_adr018_explicit_nonlive_undeclared_and_duplicate_ontime_single_debit() -> None:
+    """Findings 3.1-3.4: retired/undeclared/duplicate clean ontime ticks never double-debit cycles."""
+    p_cyc = 1.0e-4
+    # Two-component module: cid=0 runs cycles 0..1 and retires; cid=1 runs cycles 2..5 (total 6 cycles).
+    mlir_text, wit_text = _stamp_custom_program(
+        [(0, 2, 0.0), (1, 4, 0.0)],
+        p_cyc=p_cyc,
+        eps_max=0.05,
+        active_patches=1,
+    )
+    base = simulate(mlir_text, wit_text)
+    assert base.verdict == "PASS"
+    assert base.total_cycles == 6
+    assert base.accumulated_hazards == pytest.approx(6.0 * p_cyc, abs=1e-15)
+
+    # 1. Explicit clean VerdictOntimeEvent at cycle 3 targeting retired cid=0 while cid=1 is live:
+    #    ignored with IGNORED_NONLIVE_CLEAN_VERDICT, auto handles cid=1 -> exact 6*p_cyc (never 7*p_cyc).
+    retired_target = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(3, VerdictOntimeEvent(cycle=3, component_id=0, delta=(), w=0))],
+    )
+    assert retired_target.verdict == "PASS"
+    assert retired_target.accumulated_hazards == pytest.approx(6.0 * p_cyc, abs=1e-15)
+    assert any(
+        eff.cycle == 3 and eff.component_id == 0 and eff.effect == "IGNORED_NONLIVE_CLEAN_VERDICT"
+        for eff in retired_target.effects
+    )
+
+    # 2. Explicit clean VerdictOntimeEvent targeting undeclared cid=2:
+    #    fail-closed ingress validation rejects undeclared component_id=2 with ValueError.
+    with pytest.raises(ValueError, match="undeclared component_id=2"):
+        simulate(
+            mlir_text,
+            wit_text,
+            stress_events=[(3, VerdictOntimeEvent(cycle=3, component_id=2, delta=(), w=0))],
+        )
+
+    # 3. Multiple explicit clean VerdictOntimeEvents on the same cycle while two components are live:
+    #    charges active_patches * max(p_cyc) ONCE and suppresses the duplicate via IGNORED_DUPLICATE_CYCLE_VERDICT.
+    p_degraded = 4.0e-4
+    extra = (
+        TemplateEntry(
+            id=1,
+            kind="bulk_1_data",
+            d_eff=4,
+            w_cut=8,
+            p_cyc=p_degraded,
+            d_eps_drop=2.0e-4,
+            t_dec_ns=3000,
+        ),
+    )
+    mlir_dyn, wit_dyn = _stamp_custom_program(
+        [(0, 2, 0.0), (1, 5, 0.0), (0, 4, 0.0)],
+        p_cyc=p_cyc,
+        d_eps_drop=2.0e-4,
+        eps_max=0.05,
+        active_patches=10,
+        reroute_mode="deform_in_place",
+        extra_templates=extra,
+    )
+    base_dyn: list[tuple[int, SimEvent]] = [
+        (3, DefectEvent(cycle=3, component_id=1, delta_new=(1,), fault_class="data")),
+        (4, RerouteCompleteEvent(cycle=4, component_id=1)),
+    ]
+    ref_dyn = simulate(mlir_dyn, wit_dyn, stress_events=base_dyn)
+    dup_clean = simulate(
+        mlir_dyn,
+        wit_dyn,
+        stress_events=[
+            *base_dyn,
+            (5, VerdictOntimeEvent(cycle=5, component_id=0, delta=(), w=0)),
+            (5, VerdictOntimeEvent(cycle=5, component_id=1, delta=(), w=0)),
+        ],
+    )
+    assert dup_clean.verdict == "PASS"
+    assert dup_clean.accumulated_hazards == pytest.approx(ref_dyn.accumulated_hazards, abs=1e-12)
+    assert any(
+        eff.cycle == 5 and eff.component_id == 1 and eff.effect == "IGNORED_DUPLICATE_CYCLE_VERDICT"
+        for eff in dup_clean.effects
+    )
+
+    # 4. Post-horizon replay ticks on replay_owner_cid=0 after cid=1 deformed to p_degraded:
+    #    post-horizon rounds (E_t empty) charge max(p_cyc) = 10*p_degraded once per round (Finding 3.3).
+    mlir_rep, wit_rep = _stamp_custom_program(
+        [(0, 3, 0.0), (1, 4, 0.0)],
+        p_cyc=p_cyc,
+        d_eps_drop=2.0e-4,
+        eps_max=0.05,
+        active_patches=10,
+        reroute_mode="deform_in_place",
+        extra_templates=extra,
+    )
+    mod_rep = parse_mlir(mlir_rep)
+    solve_cyc = (
+        mod_rep.profile.t_solve_wc_ns + mod_rep.profile.tau_se_ns - 1
+    ) // mod_rep.profile.tau_se_ns
+    expected_reroute = float(mod_rep.profile.n_detect_cyc + solve_cyc + 5) * (10.0 * p_cyc)
+    zero_tail = HeavyTailLatencyModel(
+        p_tail=0.0,
+        tail_dist="pareto",
+        tail_scale_ns=1.0,
+        tail_alpha=2.0,
+    )
+    post_rep = replay_zenodo_slice(
+        mlir_rep,
+        wit_rep,
+        [SyndromeShot(shot_index=0, round_weights=(1,) * 10)],
+        zero_tail,
+        base_stress_events=[
+            (3, DefectEvent(cycle=3, component_id=1, delta_new=(1,), fault_class="data")),
+            (4, RerouteCompleteEvent(cycle=4, component_id=1)),
+        ],
+    )
+    assert post_rep.shots_passed == 1
+    rep_audit = post_rep.audit_logs[0]
+    assert rep_audit["total_cycles"] == 10
+    # Cycles 0..3 @ 10*p_cyc (4 ticks), cycle 4 paused during reroute (reroute hazard = expected_reroute),
+    # cycles 5..7 active on cid=1 @ 10*p_degraded (3 ticks; cycle 7 ignores retired cid=0 replay tick),
+    # and cycles 8..9 post-horizon @ 10*p_degraded via max(p_cyc) across non-aborted components (2 ticks).
+    expected_rep_haz = expected_reroute + (4.0 * 10.0 * p_cyc) + (5.0 * 10.0 * p_degraded)
+    assert any(
+        eff["cycle"] == 7
+        and eff["component_id"] == 0
+        and eff["effect"] == "IGNORED_NONLIVE_CLEAN_VERDICT"
+        for eff in cast(list[dict[str, Any]], rep_audit["effects"])
+    )
+    assert cast(dict[str, Any], rep_audit["summary"])["accumulated_hazards"] == pytest.approx(
+        expected_rep_haz, abs=1e-12
+    )
+
+
+def test_adr018_undeclared_stress_events_raise_value_error() -> None:
+    """Finding 3.1 Option A: any component-targeted event with undeclared component_id raises ValueError."""
+    p_cyc = 1.0e-4
+    mlir_text, wit_text = _stamp_custom_program(
+        [(0, 2, 0.0), (1, 4, 0.0)],
+        p_cyc=p_cyc,
+        eps_max=0.05,
+        active_patches=1,
+    )
+    bad_events: tuple[SimEvent, ...] = (
+        VerdictOntimeEvent(cycle=1, component_id=2, delta=(), w=0),
+        VerdictOntimeEvent(cycle=1, component_id=2, delta=(), w=11),
+        VerdictLateEvent(cycle=1, component_id=2, delta=(), w=11),
+        DefectEvent(cycle=1, component_id=2, delta_new=(1,), fault_class="data"),
+        EpochRequestEvent(cycle=1, component_id=2, epoch_id=1),
+    )
+    for bad_ev in bad_events:
+        with pytest.raises(ValueError, match="undeclared component_id=2"):
+            simulate(mlir_text, wit_text, stress_events=[(1, bad_ev)])
+
+    # Global events without a component target remain accepted alongside declared components.
+    global_res = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[
+            (0, HeraldEvent(cycle=0, f0=0.985, slot_id=1)),
+            (1, BufferTickEvent(cycle=1)),
+        ],
+    )
+    assert global_res.verdict == "PASS"
+    assert cast(dict[str, Any], global_res.to_audit_log()["summary"])["pairs_heralded"] == 1
+    assert global_res.accumulated_hazards == pytest.approx(6.0 * p_cyc, abs=1e-15)
+
+
+def test_adr018_same_cycle_explicit_clean_and_late_seq_order() -> None:
+    """Finding 3.2: same-cycle explicit late vs clean ontime follow deterministic input seq order."""
+    p_cyc = 1.0e-4
+    d_eps_drop = 2.0e-4
+    mlir_text, wit_text = _stamp_custom_program(
+        [(0, 3, 0.0), (1, 5, 0.0), (0, 4, 0.0)],
+        p_cyc=p_cyc,
+        d_eps_drop=d_eps_drop,
+        w_cut=10,
+        eps_max=0.05,
+        active_patches=1,
+    )
+    late_ev = VerdictLateEvent(cycle=5, component_id=0, delta=(), w=21)
+    clean_ev = VerdictOntimeEvent(cycle=5, component_id=0, delta=(), w=0)
+
+    # Order A: [VerdictLateEvent, clean VerdictOntimeEvent] -> clean ontime follows above eps_wc,
+    # restoring both live components to RUNNING (matching auto-ontime + explicit late).
+    order_a_1 = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(5, late_ev), (5, clean_ev)],
+        max_cycles=6,
+    )
+    order_a_2 = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(5, late_ev), (5, clean_ev)],
+        max_cycles=6,
+    )
+    assert order_a_1.truncated is True
+    assert [s.state for s in order_a_1.final_component_states] == ["RUNNING", "RUNNING"]
+    assert order_a_1.accumulated_hazards == pytest.approx(6.0 * p_cyc + d_eps_drop, abs=1e-15)
+    assert json.dumps(order_a_1.to_audit_log(), sort_keys=True) == json.dumps(
+        order_a_2.to_audit_log(), sort_keys=True
+    )
+
+    # Order B: [clean VerdictOntimeEvent, VerdictLateEvent] -> late fallback leaves both live
+    # components DEGRADED above eps_wc, with identical total hazard as Order A.
+    order_b_1 = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(5, clean_ev), (5, late_ev)],
+        max_cycles=6,
+    )
+    order_b_2 = simulate(
+        mlir_text,
+        wit_text,
+        stress_events=[(5, clean_ev), (5, late_ev)],
+        max_cycles=6,
+    )
+    assert order_b_1.truncated is True
+    assert [s.state for s in order_b_1.final_component_states] == ["DEGRADED", "DEGRADED"]
+    assert order_b_1.accumulated_hazards == pytest.approx(order_a_1.accumulated_hazards, abs=1e-15)
+    assert json.dumps(order_b_1.to_audit_log(), sort_keys=True) == json.dumps(
+        order_b_2.to_audit_log(), sort_keys=True
+    )

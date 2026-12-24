@@ -749,10 +749,10 @@ def replay_zenodo_slice(
     planned_horizon = sum(op.latency_cyc for op in planned_ops)
     component_ids = tuple(sorted({op.component_id for op in planned_ops} or {0}))
     planned_component_set = frozenset(component_ids)
-    replay_owner_cid = max(
-        component_ids,
-        key=lambda cid: (resid_tmpl.d_eps_drop, resid_tmpl.p_cyc, -cid),
-    )
+    # All components initialize on resid_tmpl at entry (identical initial d_eps_drop/p_cyc),
+    # so the initial conservative tie-break resolves deterministically to the lowest component_id
+    # while runtime max(p_cyc) cycle ownership and DEGRADED propagation remain global in _SimRuntime.
+    replay_owner_cid = min(component_ids)
     normalized_base = _normalize_stress_events(base_stress_events)
     for base_item in normalized_base:
         comp_obj: object = getattr(base_item.event, "component_id", None)

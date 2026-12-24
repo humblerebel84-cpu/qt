@@ -693,14 +693,18 @@ class _SimRuntime:
         self.accumulated_hazards: float = 0.0
         self.module_aborted: bool = False
         self.abort_cycle: int | None = None
-        self._explicit_ontime_cycles: set[int] = set()
+        self._explicit_ontime_events_by_cycle: dict[int, list[VerdictOntimeEvent]] = {}
         self._cycle_advance_op_indices: set[int] = set()
         self._ops_started_after_verdict_in_cycle: set[int] = set()
         self._cycle_had_verdict_debit: bool = False
+        self._cycle_had_clean_ontime_debit: bool = False
         self.shared_eps_suffix: float = self._compute_shared_eps_suffix()
+        self._declared_components: frozenset[int] = frozenset(
+            {op.component_id for op in self.planned} or {0}
+        )
         self.components: dict[int, ComponentState] = {}
         self.queues: dict[int, list[_QueuedAction]] = {}
-        for comp_id in sorted({op.component_id for op in self.planned} or {0}):
+        for comp_id in sorted(self._declared_components):
             self.components[comp_id] = self._initial_component(comp_id)
             self.queues[comp_id] = []
         self.planned_end_cycle = sum(op.latency_cyc for op in self.planned)
@@ -760,16 +764,25 @@ class _SimRuntime:
         *,
         propagate_degraded: bool = False,
         force_live_degraded: bool = False,
+        restore_live_running: bool = False,
     ) -> None:
         eps_rem = max(0.0, self.shared_eps_remaining)
         eps_suf = max(0.0, self.shared_eps_suffix)
         degrade_live = not self.module_aborted and (
             force_live_degraded or (propagate_degraded and eps_rem <= self.context.admitted.eps_wc)
         )
+        restore_live = (
+            not self.module_aborted
+            and not degrade_live
+            and restore_live_running
+            and eps_rem > self.context.admitted.eps_wc
+        )
         for cid, comp_state in list(self.components.items()):
             next_state = comp_state.state
             if degrade_live and cid in self.live_components and next_state == "RUNNING":
                 next_state = "DEGRADED"
+            elif restore_live and cid in self.live_components and next_state == "DEGRADED":
+                next_state = "RUNNING"
             if (
                 comp_state.eps_remaining != eps_rem
                 or comp_state.eps_suffix != eps_suf
@@ -790,6 +803,12 @@ class _SimRuntime:
         self.shared_eps_remaining = max(0.0, pre - actual)
         self.accumulated_hazards += actual
         return actual
+
+    def _component_w_cut(self, cid: int) -> int:
+        comp_state = self.components.get(cid)
+        if comp_state is not None:
+            return comp_state.w_cut
+        return self.resid_template.w_cut
 
     def _eligible_live_components(self) -> tuple[int, ...]:
         return tuple(
@@ -986,7 +1005,52 @@ class _SimRuntime:
             stamped_event = replace(stamped_event, epoch_id=resolved_epoch_id)
         previous_state = state.state
         pre_eps = max(0.0, self.shared_eps_remaining)
-        result = transition(state, stamped_event, self.context)
+        eval_state = state
+        restore_p_cyc = False
+        if (
+            isinstance(stamped_event, VerdictOntimeEvent)
+            and previous_state in ("RUNNING", "DEGRADED", "FENCED")
+            and stamped_event.w <= state.w_cut
+        ):
+            if self._cycle_had_clean_ontime_debit:
+                self.effects.append(
+                    SimEffectRecord(
+                        cycle=cycle,
+                        component_id=component_id,
+                        effect="IGNORED_DUPLICATE_CYCLE_VERDICT",
+                    )
+                )
+                return False
+            eligible_now = self._eligible_live_components()
+            if eligible_now and component_id not in eligible_now:
+                self.effects.append(
+                    SimEffectRecord(
+                        cycle=cycle,
+                        component_id=component_id,
+                        effect="IGNORED_NONLIVE_CLEAN_VERDICT",
+                    )
+                )
+                return False
+            if eligible_now:
+                max_p_cyc = max(
+                    (self.components[cid].p_cyc for cid in eligible_now),
+                    default=state.p_cyc,
+                )
+            else:
+                max_p_cyc = max(
+                    (
+                        self.components[cid].p_cyc
+                        for cid in self._declared_components
+                        if cid in self.components and self.components[cid].state != "ABORTED"
+                    ),
+                    default=state.p_cyc,
+                )
+            if max_p_cyc > state.p_cyc:
+                eval_state = replace(state, p_cyc=max_p_cyc)
+                restore_p_cyc = True
+        result = transition(eval_state, stamped_event, self.context)
+        if restore_p_cyc and result.state.active_template_id == state.active_template_id:
+            result = replace(result, state=replace(result.state, p_cyc=state.p_cyc))
         self._record_transition(cycle, component_id, result)
         post_eps = max(0.0, result.state.eps_remaining)
         delta = max(0.0, pre_eps - post_eps)
@@ -1017,24 +1081,30 @@ class _SimRuntime:
         if result.state.state == "ABORTED":
             self._trigger_module_fatal_abort(component_id, cycle)
             return False
-        verdict_debited = (
+        late_fallback_triggered = not result.queued_events and any(
+            inc.kind == "LATE_VERDICT_FALLBACK" for inc in result.incidents
+        )
+        clean_ontime_debited = (
             isinstance(stamped_event, VerdictOntimeEvent)
             and previous_state in ("RUNNING", "DEGRADED", "FENCED")
             and not result.queued_events
-            and not result.incidents
-        ) or (
-            isinstance(stamped_event, VerdictLateEvent)
+            and not late_fallback_triggered
+        )
+        if clean_ontime_debited:
+            self._cycle_had_clean_ontime_debit = True
+        verdict_debited = (
+            isinstance(stamped_event, (VerdictOntimeEvent, VerdictLateEvent))
             and previous_state in ("RUNNING", "DEGRADED", "FENCED")
             and not result.queued_events
         )
         if verdict_debited:
             self._cycle_had_verdict_debit = True
-            eligible_now = set(self._eligible_live_components())
+            eligible_set = set(self._eligible_live_components())
             for op_idx, op_res in self._active_ops.items():
                 if (
                     not op_res.completed
                     and op_idx not in self._ops_started_after_verdict_in_cycle
-                    and self.planned[op_idx].component_id in eligible_now
+                    and self.planned[op_idx].component_id in eligible_set
                 ):
                     self._cycle_advance_op_indices.add(op_idx)
         queue = self.queues.setdefault(component_id, [])
@@ -1051,9 +1121,8 @@ class _SimRuntime:
             self.fence_active_epoch_id = stamped_event.epoch_id
         self._sync_shared_budget_to_components(
             propagate_degraded=True,
-            force_live_degraded=(
-                isinstance(stamped_event, VerdictLateEvent) and not result.queued_events
-            ),
+            force_live_degraded=late_fallback_triggered,
+            restore_live_running=(clean_ontime_debited and result.state.state == "RUNNING"),
         )
         self._sync_component_lifecycle(component_id)
         return previous_state != "ABORTED" and not bool(result.queued_events)
@@ -1063,8 +1132,11 @@ class _SimRuntime:
         if self._is_aborted():
             return
         component_id = int(getattr(event, "component_id", 0))
-        if self.components[component_id].state in ("RUNNING", "DEGRADED") and self.queues.get(
-            component_id
+        comp_state = self.components.get(component_id)
+        if (
+            comp_state is not None
+            and comp_state.state in ("RUNNING", "DEGRADED")
+            and self.queues.get(component_id)
         ):
             self._drain_queue(cycle, component_id)
         if not self._is_aborted():
@@ -1374,23 +1446,48 @@ class _SimRuntime:
         if self.module_aborted:
             return
         eligible = self._eligible_live_components()
-        if eligible and cycle not in self._explicit_ontime_cycles:
-            owner_cid = max(eligible, key=lambda cid: (self.components[cid].p_cyc, -cid))
-            self.scheduler.schedule_event(
-                cycle,
-                VerdictOntimeEvent(
-                    cycle=cycle,
-                    component_id=owner_cid,
-                    delta=self.components[owner_cid].delta,
-                    w=0,
-                ),
+        if eligible:
+            eligible_set = set(eligible)
+            has_explicit_clean_eligible = any(
+                ev.component_id in eligible_set and ev.w <= self._component_w_cut(ev.component_id)
+                for ev in self._explicit_ontime_events_by_cycle.get(cycle, ())
             )
+            if not has_explicit_clean_eligible:
+                owner_cid = max(eligible, key=lambda cid: (self.components[cid].p_cyc, -cid))
+                self.scheduler.schedule_event(
+                    cycle,
+                    VerdictOntimeEvent(
+                        cycle=cycle,
+                        component_id=owner_cid,
+                        delta=self.components[owner_cid].delta,
+                        w=0,
+                    ),
+                )
         all_aborted = all(state.state == "ABORTED" for state in self.components.values())
         if not all_aborted and any(
             slot.state in ("HERALDED_DIRECT", "HERALDED_DISTILL")
             for slot in self.buffer.slots.values()
         ):
             self.scheduler.schedule_event(cycle, BufferTickEvent(cycle=cycle))
+
+    def _validate_stress_component_ids(
+        self,
+        stress_events: tuple[ScheduledStressEvent, ...],
+    ) -> None:
+        for stress_item in stress_events:
+            ev = stress_item.event
+            if isinstance(ev, (HeraldEvent, BufferTickEvent)):
+                continue
+            comp_id = ev.component_id
+            if isinstance(comp_id, bool) or not isinstance(comp_id, int):
+                raise ValueError(
+                    f"stress_events component_id must be a plain integer, got {comp_id!r}"
+                )
+            if comp_id not in self._declared_components:
+                raise ValueError(
+                    f"stress_events targets undeclared component_id={comp_id}; "
+                    f"admitted planned components={sorted(self._declared_components)}"
+                )
 
     def run(
         self,
@@ -1399,10 +1496,13 @@ class _SimRuntime:
         *,
         min_replay_cycles: int | None = None,
     ) -> None:
-        self._explicit_ontime_cycles.clear()
+        self._validate_stress_component_ids(stress_events)
+        self._explicit_ontime_events_by_cycle.clear()
         for stress_item in stress_events:
             if isinstance(stress_item.event, VerdictOntimeEvent):
-                self._explicit_ontime_cycles.add(stress_item.cycle)
+                self._explicit_ontime_events_by_cycle.setdefault(stress_item.cycle, []).append(
+                    stress_item.event
+                )
             self.scheduler.schedule_event(stress_item.cycle, stress_item.event)
         max_stress_cycle = max((item.cycle for item in stress_events), default=0)
         epoch_requests = sum(
@@ -1434,6 +1534,7 @@ class _SimRuntime:
             self._cycle_advance_op_indices.clear()
             self._ops_started_after_verdict_in_cycle.clear()
             self._cycle_had_verdict_debit = False
+            self._cycle_had_clean_ontime_debit = False
             op_cursor = self._schedule_cycle_cycle(cycle, op_cursor)
             if self._is_aborted():
                 self.total_cycles = cycle + 1
