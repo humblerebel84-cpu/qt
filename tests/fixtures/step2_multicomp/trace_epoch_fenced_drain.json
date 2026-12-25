@@ -1,0 +1,67 @@
+{
+  "schema_version": "ltc_stress_trace_v1",
+  "events": [
+    {
+      "event_type": "EpochRequestEvent",
+      "cycle": 38,
+      "component_id": 0,
+      "epoch_id": 1,
+      "open_windows": [
+        {
+          "window_id": 100,
+          "issued_depth": 1,
+          "delta": [1],
+          "w": 3,
+          "d_eps_drop": 1e-05
+        }
+      ]
+    },
+    {
+      "event_type": "EpochRequestEvent",
+      "cycle": 42,
+      "component_id": 1,
+      "epoch_id": 2,
+      "open_windows": [
+        {
+          "window_id": 101,
+          "issued_depth": 2,
+          "delta": [2],
+          "w": 4,
+          "d_eps_drop": 1.5e-05
+        }
+      ]
+    },
+    {
+      "event_type": "DefectEvent",
+      "cycle": 75,
+      "component_id": 1,
+      "delta_new": [1],
+      "fault_class": "data",
+      "cluster_size": 1,
+      "slot_phase": null,
+      "slot_id": null,
+      "confined_to_ancilla": false,
+      "separable": false
+    },
+    {
+      "event_type": "RerouteCompleteEvent",
+      "cycle": 79,
+      "component_id": 1
+    },
+    {
+      "event_type": "EpochRequestEvent",
+      "cycle": 86,
+      "component_id": 1,
+      "epoch_id": 3,
+      "open_windows": [
+        {
+          "window_id": 102,
+          "issued_depth": 3,
+          "delta": [1],
+          "w": 2,
+          "d_eps_drop": 5e-06
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "schema_version": "ltc_stress_trace_v1",
+  "events": [
+    {
+      "event_type": "EpochRequestEvent",
+      "cycle": 3,
+      "component_id": 0,
+      "epoch_id": 1,
+      "open_windows": [
+        {
+          "window_id": 200,
+          "issued_depth": 1,
+          "delta": [1],
+          "w": 3,
+          "d_eps_drop": 0.00095
+        }
+      ]
+    }
+  ]
+}

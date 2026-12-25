@@ -127,6 +127,9 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - Cross-component error-budget reconciliation (**`ADR-018`**, Option A resolved on `feat/v020-adr018-budget`):
   - [x] Reconcile `_SimRuntime` with the static module-global `ltc` v1.0 contract via a single shared `eps_remaining` pool, monotonic program-wide `shared_eps_suffix` frontier, single physical-cycle `active_patches` debit with replay deduplication, and immediate module-fatal Tier-4 abort.
   - [ ] Deferred to `ltc` v2.0: Option B per-component partitioned `eps_max[c]` / `active_patches[c]` for multi-tenant spatially disjoint QPU scheduling, plus optional static inter-op idle-gap reservation.
+- Phase B stress-trace transport & multi-component fixtures (**`ADR-019`**, Step 2 resolved on `feat/v020-step2-fixtures`):
+  - [x] `schemas/sim_stress_trace.schema.json` (`ltc_stress_trace_v1`), `validate_stress_trace_schema()`, `qt-ltc sim --stress-events`, and multi-component five-op `prefill` fixture suite (`tests/fixtures/step2_multicomp/`).
+  - [ ] Queued next (Step 3 on `feat/v020-step3-frontend`): `src/qt_ltc/frontend/` (`pbc_circuit_v1`, constrained OpenQASM 2 Clifford+T parser, `hardware_map_v1`, and initial QFT / ripple-carry adder / Trotterized Ising benchmarks).
 
 ---
 
