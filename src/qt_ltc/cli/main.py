@@ -180,6 +180,36 @@ def _emit_io_error(exc: LtcError, *, as_json: bool) -> int:
     return 2
 
 
+def _emit_frontend_error(
+    code: str,
+    message: str,
+    *,
+    location: str | None,
+    as_json: bool,
+) -> int:
+    if as_json:
+        payload = {
+            "verdict": "FAIL",
+            "computed_ir_hash": None,
+            "computed_qir_hash": None,
+            "computed_witness_hash": None,
+            "diagnostics": [
+                {
+                    "code": code,
+                    "invariant": code,
+                    "message": message,
+                    "location": location,
+                    "expected": None,
+                    "actual": None,
+                }
+            ],
+        }
+        _write_stdout(json.dumps(payload, indent=2) + "\n")
+    else:
+        _write_stderr(f"error: {message}\n")
+    return 2
+
+
 def _build_parser() -> _SafeArgumentParser:
     parser = _SafeArgumentParser(
         prog="qt-ltc",
@@ -1256,14 +1286,14 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
         raise
 
 
-def _write_output_file(path: Path, payload: bytes) -> None:
+def _write_output_file(path: Path, payload: bytes, *, context: str = "admission") -> None:
     try:
         _atomic_write_bytes(path, payload)
     except OSError as exc:
         raise LtcError.create(
             ErrorCode.CLI_IO_ERROR,
             "CLI_IO",
-            f"Failed to write admission output {path}: {exc}",
+            f"Failed to write {context} output {path}: {exc}",
             location=str(path),
         ) from exc
 
@@ -1837,18 +1867,20 @@ def _run_compile(args: argparse.Namespace) -> int:
     except LtcError as exc:
         return _emit_io_error(exc, as_json=as_json)
     except FrontendError as exc:
-        err_code = (
-            ErrorCode.SCHEMA_VALIDATION_FAILED
-            if exc.code == "FRONTEND_SCHEMA_ERROR"
-            else ErrorCode.CLI_IO_ERROR
-        )
-        err = LtcError.create(
-            err_code,
+        if isinstance(exc.__cause__, (OSError, UnicodeDecodeError, json.JSONDecodeError)):
+            err = LtcError.create(
+                ErrorCode.CLI_IO_ERROR,
+                "CLI_IO",
+                str(exc),
+                location=exc.location,
+            )
+            return _emit_io_error(err, as_json=as_json)
+        return _emit_frontend_error(
             exc.code,
             str(exc),
             location=exc.location,
+            as_json=as_json,
         )
-        return _emit_io_error(err, as_json=as_json)
     except (
         OSError,
         UnicodeDecodeError,
@@ -1892,7 +1924,7 @@ def _run_compile(args: argparse.Namespace) -> int:
             prior_outputs[path] = _snapshot_output(path)
         for path, text in output_specs:
             attempted_paths.append(path)
-            _write_output_file(path, text.encode("utf-8"))
+            _write_output_file(path, text.encode("utf-8"), context="compile")
     except (LtcError, OSError) as exc:
         _restore_outputs(prior_outputs, attempted_paths)
         if not out_dir_existed:

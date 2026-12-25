@@ -128,6 +128,8 @@ def _load_json_object(path: Path, *, label: str) -> dict[str, object]:
         ) from exc
     try:
         loaded: object = json.loads(raw_text, parse_constant=_reject_nonfinite_json_constant)
+    except FrontendError:
+        raise
     except json.JSONDecodeError as exc:
         raise FrontendError(
             "FRONTEND_PARSE_ERROR",
@@ -138,6 +140,12 @@ def _load_json_object(path: Path, *, label: str) -> dict[str, object]:
         raise FrontendError(
             "FRONTEND_PARSE_ERROR",
             f"{label} JSON exceeds maximum supported nesting depth",
+            location=str(path),
+        ) from exc
+    except ValueError as exc:
+        raise FrontendError(
+            "FRONTEND_SCHEMA_ERROR",
+            f"{label} JSON value conversion failed: {exc}",
             location=str(path),
         ) from exc
     if not isinstance(loaded, dict):
@@ -188,7 +196,9 @@ def parse_pbc_circuit_mapping(payload: Mapping[str, object]) -> PbcCircuit:
         raise FrontendError("FRONTEND_SCHEMA_ERROR", "ops must be a non-empty list", location="ops")
 
     ops: list[PbcOp] = []
-    unconsumed_t_bit: dict[int, bool] = {}
+    # i1 SSA values are non-linear/reusable, so multiple cond_clifford ops may read
+    # the most recent t_inject bit produced on a qubit.
+    has_t_inject_bit: dict[int, bool] = {}
 
     for idx, entry in enumerate(raw_ops):
         loc = f"ops[{idx}]"
@@ -303,7 +313,7 @@ def parse_pbc_circuit_mapping(payload: Mapping[str, object]) -> PbcCircuit:
                     f"result_cbit={rcbit} out of range [0, {num_cbits})",
                     location=f"{loc}.result_cbit",
                 )
-            unconsumed_t_bit[q] = True
+            has_t_inject_bit[q] = True
             ops.append(
                 PbcTInjectOp(
                     op="t_inject",
@@ -336,7 +346,13 @@ def parse_pbc_circuit_mapping(payload: Mapping[str, object]) -> PbcCircuit:
                         location=f"{loc}.cbit",
                     )
             else:
-                if not unconsumed_t_bit.get(q, False):
+                if raw_cbit is not None:
+                    raise FrontendError(
+                        "FRONTEND_VALIDATION_ERROR",
+                        "cbit must not be specified when cond_source='last_t_inject'",
+                        location=f"{loc}.cbit",
+                    )
+                if not has_t_inject_bit.get(q, False):
                     raise FrontendError(
                         "FRONTEND_VALIDATION_ERROR",
                         f"cond_source='last_t_inject' on qubit {q} requires a preceding t_inject on qubit {q}",
@@ -498,6 +514,12 @@ def parse_hardware_map_mapping(payload: Mapping[str, object]) -> HardwareMap:
     )
     target_distance = _req_int(payload.get("target_distance"), "target_distance", minimum=3)
     seam_d = _req_int(payload.get("seam_d"), "seam_d", minimum=3)
+    if seam_d != target_distance:
+        raise FrontendError(
+            "FRONTEND_VALIDATION_ERROR",
+            f"hardware_map.seam_d={seam_d} must equal target_distance={target_distance}",
+            location="seam_d",
+        )
     lqubit_family = cast(
         Literal["rotated_surface", "q412"],
         _req_str(payload.get("lqubit_family"), "lqubit_family"),

@@ -372,33 +372,38 @@ With `ADR-019` Step 2 (`9fbf2df`) merged, `qt-ltc` provides a schema-validated J
 
 #### 2. Constrained OpenQASM 2 Clifford+T Parser & Deterministic Lowering
 - **Dedicated lexer + recursive-descent parser (`src/qt_ltc/frontend/qasm2.py`):** Character-by-character tokenizer and recursive-descent parser with exact `line:col` diagnostics. Zero `re` / regex-based IR parsing.
+- **Lexical & size bounds:** Strict ASCII-only identifiers (`[A-Za-z_][A-Za-z0-9_]*`), ASCII digits, integer literals capped at `MAX_QASM_INT_DIGITS = 16` and `MAX_SAFE_INT = 9007199254740991` (rejected in lexer with `FRONTEND_PARSE_ERROR`), and `qreg`/`creg` sizes bounded to `1 <= size <= MAX_QASM_REGISTER_SIZE` (`4096`, rejected with `FRONTEND_VALIDATION_ERROR`).
 - **Supported subset (strictly acyclic, unrolled):**
   - Required header: `OPENQASM 2.0;`
   - Optional `include "qelib1.inc";` (any other `include` rejected fail-closed)
   - `//` line comments
-  - Declarations: `qreg <ident>[<N>];`, `creg <ident>[<N>];` (`N >= 1`, unique names)
+  - Declarations: `qreg <ident>[<N>];`, `creg <ident>[<N>];` (`1 <= N <= 4096`, unique ASCII names)
   - Zero-parameter Clifford+T gates: `id`, `x`, `y`, `z`, `h`, `s`, `sdg`, `t`, `tdg`, `sx`, `sxdg`, `cx` (distinct control/target required on `cx`, all indices in bounds)
-  - Measurements & barriers: `measure <qreg>[i] -> <creg>[j];`, `barrier <args>;`
-  - Classical feed-forward: `if (<creg> == <uint>) <single_qubit_clifford> <qreg>[i];` restricted strictly to gates mapping to `ALLOWED_CLIFFORD_GATES` (`{"I", "X", "Y", "Z", "H", "S", "Sdg", "SX", "SXdg"}`)
-- **Fail-closed rejections:** Wrong/missing `OPENQASM` version, parametric gates (`rx`, `ry`, `rz`, `u1`/`u2`/`u3`, `p`, `crz`), custom `gate` definitions, `opaque`, `reset`, non-Clifford gate under `if`, out-of-range indices, duplicate register names, self-targeted `cx q[i], q[i]`, or trailing garbage tokens raise `FrontendError` (CLI non-zero exit).
+  - Classical feed-forward: `if (<creg> == 1) <single_qubit_clifford> <qreg>[i];` strictly restricted to 1-bit `creg` (`size == 1`), positive single-bit equality `== 1`, and gates mapping to `ALLOWED_CLIFFORD_GATES` (`{"I", "X", "Y", "Z", "H", "S", "Sdg", "SX", "SXdg"}`).
+- **Fail-closed rejections:** Wrong/missing `OPENQASM` version, parametric gates (`rx`, `ry`, `rz`, `u1`/`u2`/`u3`, `p`, `crz`), custom `gate` definitions, `opaque`, `reset`, `measure` and `barrier` (rejected explicitly with `FRONTEND_UNSUPPORTED_QASM` because the closed 5-op `ltc` v1.0 dialect has no `ltc.measure` or `ltc.barrier` op; declare external control bits via 1-bit `creg` inputs and use `t`/`tdg` for magic-state `t_inject` measurement feed-forward), multi-bit `creg` equality in `if`, inverted/non-1 equality (`if (c == 0)` or `value != 1`), non-Clifford gate under `if`, non-ASCII identifiers, out-of-range indices, duplicate register names, self-targeted `cx q[i], q[i]`, or trailing garbage tokens raise `FrontendError` (CLI non-zero exit).
 - **Deterministic QASM 2 -> `pbc_circuit_v1` lowering:**
   - `t` / `tdg`: lowers to `t_inject` (using a dedicated linear `factory_slot`) followed by conditional `cond_clifford` (`S` for `t`, `Sdg` for `tdg`, driven by the `t_inject` `i1` measurement result).
   - `cx q[c], q[t]`: lowers to `remote_seam_merge` between control and target logical qubits (using a dedicated linear `full_batch` `seam_batch` with `batch_size = seam_d * (2 * seam_d - 1)`).
   - Unconditioned `h`, `s`, `sdg`, `sx`, `sxdg`, `x`, `y`, `z`, `id`: lowers to `patch_rotate` (explicitly preserving deterministic op order and per-qubit `component_id` attribution; Pauli ops tagged `branch_class="pauli_deferred"`, Clifford ops tagged `branch_class="clifford_sinkable"` with `max_sink_cyc` per mapping policy).
-  - `if (<creg> == k) <clifford> q[i]`: lowers to `cond_clifford` (`branch_class="hard_barrier"`) and records an `epoch_barrier` entry so the paired `ltc_stress_trace_v1` emits a deterministic `EpochRequestEvent` at the planned start cycle.
+  - `if (<creg> == 1) <clifford> q[i]`: lowers to `cond_clifford` (`branch_class="hard_barrier"`, `cond_source="cbit"`, reading the single external `i1` bit of `<creg>`) and records an `epoch_barrier` entry so the paired `ltc_stress_trace_v1` emits a deterministic `EpochRequestEvent` at the planned start cycle.
   - Multi-component assignment: deterministic contiguous block partition across `min(num_components, num_qubits)`, ensuring multi-qubit benchmarks span `component_id`s `0..C-1` reproducibly.
 
 #### 3. AST-Backed MLIR Emission & `qt-ltc compile` CLI
 - **Structured AST emission (`src/qt_ltc/frontend/lowering.py`):** Builds typed `MlirModule` / `MlirFunc` / `MlirBlock` / `MlirOp` nodes (`src/qt_ltc/core/model.py`) with:
+  - emitted `pbc_dict` validated against `schemas/pbc_circuit.schema.json` before returning/writing artifacts,
+  - `hw_map.seam_d == hw_map.target_distance` enforced in both loader and lowering,
+  - `code_convert.src_d == cur_ty.d` chain validation against the live qubit distance before emitting `ltc.code_convert` (and live `dst_d`/`dst_orient` propagation to downstream ops),
+  - `t_inject.result_cbit` SSA binding: pre-scans ops in execution order so external `%c_j : i1` function parameters are created only for bits read by `cond_source="cbit"` *prior* to any `t_inject` write; `t_inject(result_cbit=j)` updates `cbit_ssa[j]` to its `%tbit_*` `i1` SSA result so downstream `cond_source="cbit"` consumes the produced bit directly,
   - void return convention verified in Phase 1 (`func.func (...) -> ()` with `result_types=()`, entry block `^bb0` args mirroring `func.params`, and 0-operand `func.return` terminator, passing `admit`, `verify` `.ll`/`.bc`, `qir-canonical --strip-witness-hash`, and `sim` cleanly without artificial multi-qubit collapse),
   - one distinct `%fac_k : !ltc.factory_slot<...>` parameter per `t_inject` and one distinct `%batch_m : !ltc.seam_batch<..., mode="full_batch", batch_size=seam_d*(2*seam_d-1)>` parameter per `remote_seam_merge` (`V8` linearity),
   - placeholder `("eps_suffix", 0.0)` on every raw `ltc.*` op,
-  - `admitted.witness_hash = ""` and `schedule_verified = False`,
+  - unstamped placeholder `admitted` fields (`D_buf_cyc`, `H_max_cyc`, `spec_cap_cyc`, `admitted_pool`, `eps_wc=0.0`, `eps_slack=0.0`, `witness_hash=""`) and `schedule_verified = False` in `<stem>_raw.mlir`; these placeholders are overwritten by `qt-ltc admit` and must not be treated as admitted metrics,
   - canonical text emitted strictly via `canonicalize_mlir(module, blank_witness_hash=True)` (`src/qt_ltc/core/mlir_printer.py:371`).
 - **Paired stress trace emission:** Generates a deterministic `ltc_stress_trace_v1` JSON payload validated via `validate_stress_trace_schema()` (empty `events` if no `epoch_barriers`, or deterministic `EpochRequestEvent` records at planned start cycles).
 - **CLI subcommand (`qt-ltc compile`):**
   - Arguments: mutually exclusive `--pbc <json>` or `--qasm <qasm>`, required `--hw-map <json>`, required `--out-dir <dir>`, optional `--json`.
-  - Outputs in `--out-dir`: `<stem>_raw.mlir`, `<stem>.pbc.json`, `<stem>_stress_trace.json`, `<stem>_catalog.json`, `<stem>_budget.json`, `<stem>_policy.json`, `<stem>_stall.json`, and `<stem>_manifest.json` (carrying `provenance`, `source_provenance`, SHA-256 hashes, op counts, component list, `required_pool`, and `planned_total_latency_cyc`).
+  - Error taxonomy: surfaces `FRONTEND_PARSE_ERROR`, `FRONTEND_UNSUPPORTED_QASM`, `FRONTEND_VALIDATION_ERROR`, and `FRONTEND_SCHEMA_ERROR` directly in structured error output (exit 2), reserving `CLI_IO_ERROR` for genuine I/O, OS, UTF-8, and JSON-decode failures.
+  - Outputs in `--out-dir`: `<stem>_raw.mlir`, `<stem>.pbc.json`, `<stem>_stress_trace.json`, `<stem>_catalog.json`, `<stem>_budget.json`, `<stem>_policy.json`, `<stem>_stall.json`, and `<stem>_manifest.json` (carrying `provenance`, `source_provenance`, `target_distance`, `default_seam_d`, `effective_seam_ds`, SHA-256 hashes, op counts, component list, `required_pool`, and `planned_total_latency_cyc`).
   - Downstream execution works directly through the unmodified frozen toolchain: `qt-ltc admit` -> `qt-ltc verify` -> `qir-canonical` -> `qt-ltc sim --stress-events`.
 
 #### 4. Initial Unrolled Algorithmic Benchmark Suite

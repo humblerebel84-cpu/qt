@@ -2,6 +2,10 @@
   "qft_3q": {
     "provenance": "synthetic",
     "source_provenance": "qasm2_lowered",
+    "default_seam_d": 7,
+    "effective_seam_ds": [
+      7
+    ],
     "declared_components": [
       0,
       1
@@ -16,7 +20,7 @@
     "required_pool": 637,
     "planned_total_latency_cyc": 210,
     "raw_mlir_sha256": "sha256:cad6dd7635704e8ab6a6f4a9839a4903a155fa2500ae3da615067035391943ed",
-    "pbc_json_sha256": "sha256:0206fe00ffcaed99b174ee69d2f2b66f431fd3abf51a3ec5f550e271dca12b13",
+    "pbc_json_sha256": "sha256:c6bd24e1c57a38d2549139bbbca6190b66c989a0c1961c0351de411230ad07d5",
     "stress_trace_sha256": "sha256:1143f5779965476acf9c60d32d9306aeb472d529aa61b51d8eff030cd138a628",
     "admitted_mlir_sha256": "sha256:c54e797cca312847d15aa640b75d84ba3e06f7e2ddb05a0f58058d9ab34f2f72",
     "witness_file_sha256": "sha256:27a35b40aa0346026097afa341f97d88f185e64076d6b7cd7a097a0282d1378d",
@@ -58,6 +62,10 @@
   "adder_4q": {
     "provenance": "synthetic",
     "source_provenance": "qasm2_lowered",
+    "default_seam_d": 7,
+    "effective_seam_ds": [
+      7
+    ],
     "declared_components": [
       0,
       1
@@ -114,6 +122,10 @@
   "ising_3q": {
     "provenance": "synthetic",
     "source_provenance": "qasm2_lowered",
+    "default_seam_d": 7,
+    "effective_seam_ds": [
+      7
+    ],
     "declared_components": [
       0,
       1
@@ -170,6 +182,10 @@
   "pbc_five_op": {
     "provenance": "synthetic",
     "source_provenance": "pbc_direct",
+    "default_seam_d": 7,
+    "effective_seam_ds": [
+      7
+    ],
     "declared_components": [
       0,
       1
@@ -183,17 +199,17 @@
     },
     "required_pool": 91,
     "planned_total_latency_cyc": 63,
-    "raw_mlir_sha256": "sha256:05f3fdafc8488df14f7e345c9d9097bf829fc951a5f2f385eecf36599c763adf",
+    "raw_mlir_sha256": "sha256:36ee350b7e985141cccf7fdb0af745ee1caed0d3bc3667d1de9895637fd17cc8",
     "pbc_json_sha256": "sha256:10d5eaafb093e2269618eed4fa13f541ae57817c64eba70e8f15d2b2602f0704",
     "stress_trace_sha256": "sha256:3c225061c47eb75aefb035dda1386680acd5a4cf4be37a0c7e01652f73825e9d",
-    "admitted_mlir_sha256": "sha256:61bda748a6874345917f90eed2fbc97a6e5296ec244c4659b7ec62a393abf7b5",
-    "witness_file_sha256": "sha256:abfb5e4b2da87a8512b1f5fcda697c0e4cef8e2006dd8fe99242d15971f1545a",
-    "witness_hash": "sha256:e94909c1f27e3f32b6197a5b6fe69ff526a9d4634db1493b533ee6fd5a7dfdc1",
-    "verified_ir_hash": "sha256:fe92e3c67d69312f15575572f0affc56c6b5721abaa137dda25e947af47fbe9d",
-    "verified_qir_hash": "sha256:b23a80bfc5d7832547dcd03b56a335ca79bdeb28c54b1d21b9bf2d294aad579a",
-    "qir_ll_sha256": "sha256:3168d7050ebcbfa98907196012b51b8129d8cea7e59ad3dc3fc056e56ccf7f3f",
-    "qir_bc_sha256": "sha256:cc5eb1ac1aaa96ec4640310c8e480476c27402ccf0b00d39c68af1cb3d7842ae",
-    "qir_canonical_hash": "sha256:b23a80bfc5d7832547dcd03b56a335ca79bdeb28c54b1d21b9bf2d294aad579a",
+    "admitted_mlir_sha256": "sha256:34b0a064bc019c8c7d675ed4b39a0bdaf8f46cdb034914701147bb3b5acbdb55",
+    "witness_file_sha256": "sha256:09d0309925bd5a967e8fc1b1b4180f7da7e967707cef608ebdd58b5ed320323e",
+    "witness_hash": "sha256:804c43eb131b847c0e337b33a3accd9d29388fdc5d748807bca027310628866b",
+    "verified_ir_hash": "sha256:74e28628a5876b183666337ee785c59fec5487aab56aaf8bc264d4ab813196a2",
+    "verified_qir_hash": "sha256:bc069cc51383d7bd058d88adc93a1c673cdd55afacb7e2ac0be86d47bcb7f44d",
+    "qir_ll_sha256": "sha256:ab7fe5e72815a65f22fa13288a84e5db6b51480ea5d35a8aabe9829c3968cdc0",
+    "qir_bc_sha256": "sha256:8a9af3bb5a4dbf4dd6d55ee7b772234448a062ab1cfd32c6156d1dc4bb3e03cb",
+    "qir_canonical_hash": "sha256:bc069cc51383d7bd058d88adc93a1c673cdd55afacb7e2ac0be86d47bcb7f44d",
     "program_eps_suffix_entry": 9.040000000000002e-05,
     "eps_wc": 0.00023040000000000002,
     "eps_slack": 0.0097696,

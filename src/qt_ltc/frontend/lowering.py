@@ -31,7 +31,10 @@ from qt_ltc.frontend.types import (
     PbcRemoteSeamMergeOp,
     PbcTInjectOp,
 )
-from qt_ltc.verifier.engine import validate_stress_trace_schema
+from qt_ltc.verifier.engine import (
+    validate_pbc_circuit_schema,
+    validate_stress_trace_schema,
+)
 
 
 def _canonical_json_text(obj: object) -> str:
@@ -60,6 +63,22 @@ def _common_op_attrs(
 
 def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtifacts:
     """Lower a validated PbcCircuit + HardwareMap into canonical raw LTC MLIR & stress trace."""
+    pbc_dict = _pbc_to_json_dict(circuit)
+    pbc_diags = validate_pbc_circuit_schema(cast(dict[str, object], pbc_dict))
+    if pbc_diags:
+        details = "; ".join(f"{diag.location}: {diag.message}" for diag in pbc_diags)
+        raise FrontendError(
+            "FRONTEND_SCHEMA_ERROR",
+            f"Emitted pbc_circuit_v1 failed schema validation: {details}",
+            location=pbc_diags[0].location,
+        )
+    if hw_map.seam_d != hw_map.target_distance:
+        raise FrontendError(
+            "FRONTEND_VALIDATION_ERROR",
+            f"hardware_map.seam_d={hw_map.seam_d} must equal target_distance={hw_map.target_distance}",
+            location="seam_d",
+        )
+
     d = hw_map.target_distance
     base_orient = hw_map.lqubit_orient
     family = hw_map.lqubit_family
@@ -74,17 +93,22 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
         qubit_ssa[q_idx] = ssa
         qubit_type[q_idx] = q_ty
 
-    used_cbits = sorted(
-        {
-            op.cbit
-            for op in circuit.ops
-            if isinstance(op, PbcCondCliffordOp)
-            and op.cond_source == "cbit"
-            and op.cbit is not None
-        }
-    )
+    # Allocate external %c_<j> : i1 params only for cbits read prior to any t_inject write.
+    written_cbits: set[int] = set()
+    external_cbits_set: set[int] = set()
+    for op in circuit.ops:
+        if isinstance(op, PbcCondCliffordOp) and op.cond_source == "cbit":
+            if op.cbit is None:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    "cond_clifford with cond_source='cbit' requires a cbit index",
+                )
+            if op.cbit not in written_cbits:
+                external_cbits_set.add(op.cbit)
+        elif isinstance(op, PbcTInjectOp) and op.result_cbit is not None:
+            written_cbits.add(op.result_cbit)
     cbit_ssa: dict[int, str] = {}
-    for c_idx in used_cbits:
+    for c_idx in sorted(external_cbits_set):
         ssa = f"%c_{c_idx}"
         params.append((ssa, "i1"))
         cbit_ssa[c_idx] = ssa
@@ -124,6 +148,7 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
     }
     cycle_cursor = 0
     required_pool = 0
+    used_seam_ds: set[int] = set()
 
     for op in circuit.ops:
         op_start_cycles.append(cycle_cursor)
@@ -132,6 +157,14 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
             cost = hw_map.op_costs["code_convert"]
             comp_id = circuit.qubit_components[op.qubit]
             cur_ty = qubit_type[op.qubit]
+            if op.src_d != cur_ty.d:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    (
+                        f"code_convert on qubit {op.qubit} specifies src_d={op.src_d}, "
+                        f"but live qubit distance is d={cur_ty.d}"
+                    ),
+                )
             out_ty = LqubitType(family=family, d=op.dst_d, orient=op.dst_orient)
             out_ssa = f"%v_{ssa_seq}"
             ssa_seq += 1
@@ -155,7 +188,6 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
             qubit_ssa[op.qubit] = out_ssa
             qubit_type[op.qubit] = out_ty
             cycle_cursor += cost.latency_cyc
-            _ = cur_ty
         elif isinstance(op, PbcPatchRotateOp):
             op_counts["patch_rotate"] += 1
             cost = hw_map.op_costs["patch_rotate"]
@@ -202,6 +234,7 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
                     "FRONTEND_VALIDATION_ERROR",
                     f"remote_seam_merge seam_d={op_seam_d} mismatches qubit distance d={ty_tgt.d}",
                 )
+            used_seam_ds.add(op_seam_d)
             comp_id = circuit.qubit_components[op.target_qubit]
             out_ssa = f"%v_{ssa_seq}"
             ssa_seq += 1
@@ -256,6 +289,8 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
             fac_idx += 1
             qubit_ssa[op.qubit] = q_out
             last_t_bit[op.qubit] = bit_out
+            if op.result_cbit is not None:
+                cbit_ssa[op.result_cbit] = bit_out
             cycle_cursor += cost.latency_cyc
         elif isinstance(op, PbcCondCliffordOp):
             op_counts["cond_clifford"] += 1
@@ -263,7 +298,11 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
             comp_id = circuit.qubit_components[op.qubit]
             cur_ty = qubit_type[op.qubit]
             if op.cond_source == "cbit":
-                assert op.cbit is not None
+                if op.cbit is None or op.cbit not in cbit_ssa:
+                    raise FrontendError(
+                        "FRONTEND_VALIDATION_ERROR",
+                        f"cond_clifford references unavailable cbit {op.cbit!r}",
+                    )
                 cond_ssa = cbit_ssa[op.cbit]
             else:
                 if op.qubit not in last_t_bit:
@@ -394,7 +433,8 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
         "provenance": hw_map.provenance,
         "source_provenance": circuit.source_provenance,
         "target_distance": hw_map.target_distance,
-        "seam_d": hw_map.seam_d,
+        "default_seam_d": hw_map.seam_d,
+        "effective_seam_ds": sorted(used_seam_ds),
         "declared_components": sorted(set(circuit.qubit_components)),
         "op_counts": cast(JsonValue, op_counts),
         "required_pool": required_pool,

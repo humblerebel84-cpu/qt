@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from qt_ltc.core.jcs_hash import JsonValue
+from qt_ltc.core.jcs_hash import MAX_SAFE_INT, JsonValue
 from qt_ltc.frontend.types import (
     EpochBarrier,
     FrontendError,
@@ -13,14 +13,15 @@ from qt_ltc.frontend.types import (
     PbcPatchRotateOp,
     PbcRemoteSeamMergeOp,
     PbcTInjectOp,
-    QasmBarrierStmt,
     QasmGateStmt,
     QasmIfStmt,
-    QasmMeasureStmt,
     QasmProgram,
     QasmRegDecl,
     QasmStatement,
 )
+
+MAX_QASM_INT_DIGITS: int = 16
+MAX_QASM_REGISTER_SIZE: int = 4096
 
 _SINGLE_QUBIT_CLIFFORD_MAP: dict[str, str] = {
     "id": "I",
@@ -51,6 +52,22 @@ class _Token:
 
 def _loc(line: int, col: int) -> str:
     return f"line {line}, col {col}"
+
+
+def _is_ascii_alpha(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _is_ascii_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
+def _is_ascii_ident_start(ch: str) -> bool:
+    return _is_ascii_alpha(ch) or ch == "_"
+
+
+def _is_ascii_ident_char(ch: str) -> bool:
+    return _is_ascii_alpha(ch) or _is_ascii_digit(ch) or ch == "_"
 
 
 def _tokenize(source: str) -> list[_Token]:
@@ -150,30 +167,43 @@ def _tokenize(source: str) -> list[_Token]:
             tokens.append(_Token("STRING", "".join(chars), tok_line, tok_col))
             continue
 
-        if ch.isalpha() or ch == "_":
+        if _is_ascii_ident_start(ch):
             start = i
-            while i < n and (source[i].isalnum() or source[i] == "_"):
+            while i < n and _is_ascii_ident_char(source[i]):
                 advance()
             tokens.append(_Token("IDENT", source[start:i], tok_line, tok_col))
             continue
 
-        if ch.isdigit():
+        if _is_ascii_digit(ch):
             start = i
-            while i < n and source[i].isdigit():
+            while i < n and _is_ascii_digit(source[i]):
                 advance()
             if i < n and source[i] == ".":
                 advance()
-                if i >= n or not source[i].isdigit():
+                if i >= n or not _is_ascii_digit(source[i]):
                     raise FrontendError(
                         "FRONTEND_PARSE_ERROR",
                         "Malformed version or decimal literal",
                         location=_loc(tok_line, tok_col),
                     )
-                while i < n and source[i].isdigit():
+                while i < n and _is_ascii_digit(source[i]):
                     advance()
                 tokens.append(_Token("REAL", source[start:i], tok_line, tok_col))
             else:
-                tokens.append(_Token("INT", source[start:i], tok_line, tok_col))
+                lit = source[start:i]
+                if len(lit) > MAX_QASM_INT_DIGITS:
+                    raise FrontendError(
+                        "FRONTEND_PARSE_ERROR",
+                        f"Integer literal exceeds maximum length of {MAX_QASM_INT_DIGITS} digits",
+                        location=_loc(tok_line, tok_col),
+                    )
+                if int(lit) > MAX_SAFE_INT:
+                    raise FrontendError(
+                        "FRONTEND_PARSE_ERROR",
+                        f"Integer literal {lit} exceeds MAX_SAFE_INT ({MAX_SAFE_INT})",
+                        location=_loc(tok_line, tok_col),
+                    )
+                tokens.append(_Token("INT", lit, tok_line, tok_col))
             continue
 
         raise FrontendError(
@@ -217,16 +247,6 @@ class _Qasm2Parser:
         idx_tok = self._expect("INT")
         self._expect("PUNCT", "]")
         return name_tok.value, int(idx_tok.value), name_tok.line, name_tok.col
-
-    def _parse_barrier_target(self) -> tuple[str, int | None, int, int]:
-        name_tok = self._expect("IDENT")
-        nxt = self._peek()
-        if nxt.kind == "PUNCT" and nxt.value == "[":
-            self._advance()
-            idx_tok = self._expect("INT")
-            self._expect("PUNCT", "]")
-            return name_tok.value, int(idx_tok.value), name_tok.line, name_tok.col
-        return name_tok.value, None, name_tok.line, name_tok.col
 
     def parse(self) -> QasmProgram:
         header_tok = self._expect("IDENT", "OPENQASM")
@@ -283,10 +303,13 @@ class _Qasm2Parser:
                 self._expect("PUNCT", "]")
                 self._expect("PUNCT", ";")
                 size = int(size_tok.value)
-                if size < 1:
+                if size < 1 or size > MAX_QASM_REGISTER_SIZE:
                     raise FrontendError(
                         "FRONTEND_VALIDATION_ERROR",
-                        f"{reg_kind} {name_tok.value!r} size must be >= 1, got {size}",
+                        (
+                            f"{reg_kind} {name_tok.value!r} size must be in "
+                            f"[1, {MAX_QASM_REGISTER_SIZE}], got {size}"
+                        ),
                         location=_loc(size_tok.line, size_tok.col),
                     )
                 if name_tok.value in qregs or name_tok.value in cregs:
@@ -309,64 +332,17 @@ class _Qasm2Parser:
                     location=_loc(tok.line, tok.col),
                 )
 
-            if kw == "measure":
-                self._advance()
-                qname, qidx, ql, qc = self._parse_indexed_arg()
-                self._expect("ARROW")
-                cname, cidx, cl, cc = self._parse_indexed_arg()
-                self._expect("PUNCT", ";")
-                if qname not in qregs:
-                    raise FrontendError(
-                        "FRONTEND_VALIDATION_ERROR",
-                        f"Undeclared quantum register {qname!r}",
-                        location=_loc(ql, qc),
-                    )
-                if qidx < 0 or qidx >= qregs[qname]:
-                    raise FrontendError(
-                        "FRONTEND_VALIDATION_ERROR",
-                        f"Qubit index {qname}[{qidx}] out of range [0, {qregs[qname]})",
-                        location=_loc(ql, qc),
-                    )
-                if cname not in cregs:
-                    raise FrontendError(
-                        "FRONTEND_VALIDATION_ERROR",
-                        f"Undeclared classical register {cname!r}",
-                        location=_loc(cl, cc),
-                    )
-                if cidx < 0 or cidx >= cregs[cname]:
-                    raise FrontendError(
-                        "FRONTEND_VALIDATION_ERROR",
-                        f"Classical bit index {cname}[{cidx}] out of range [0, {cregs[cname]})",
-                        location=_loc(cl, cc),
-                    )
-                statements.append(QasmMeasureStmt(qname, qidx, cname, cidx, tok.line, tok.col))
-                continue
-
-            if kw == "barrier":
-                self._advance()
-                targets: list[tuple[str, int | None]] = []
-                while True:
-                    rname, ridx, rl, rc = self._parse_barrier_target()
-                    if rname not in qregs:
-                        raise FrontendError(
-                            "FRONTEND_VALIDATION_ERROR",
-                            f"Undeclared quantum register {rname!r} in barrier",
-                            location=_loc(rl, rc),
-                        )
-                    if ridx is not None and (ridx < 0 or ridx >= qregs[rname]):
-                        raise FrontendError(
-                            "FRONTEND_VALIDATION_ERROR",
-                            f"Qubit index {rname}[{ridx}] out of range [0, {qregs[rname]})",
-                            location=_loc(rl, rc),
-                        )
-                    targets.append((rname, ridx))
-                    if self._peek().kind == "PUNCT" and self._peek().value == ",":
-                        self._advance()
-                        continue
-                    break
-                self._expect("PUNCT", ";")
-                statements.append(QasmBarrierStmt(tuple(targets), tok.line, tok.col))
-                continue
+            if kw in ("measure", "barrier"):
+                raise FrontendError(
+                    "FRONTEND_UNSUPPORTED_QASM",
+                    (
+                        f"Statement {kw!r} is unsupported because the closed 5-op ltc v1.0 "
+                        f"dialect has no 'ltc.{kw}' op; declare external control bits via 1-bit "
+                        "'creg' inputs and use 't'/'tdg' for magic-state t_inject measurement "
+                        "feed-forward"
+                    ),
+                    location=_loc(tok.line, tok.col),
+                )
 
             if kw == "if":
                 self._advance()
@@ -396,12 +372,25 @@ class _Qasm2Parser:
                         f"Undeclared classical register {cname_tok.value!r} in 'if'",
                         location=_loc(cname_tok.line, cname_tok.col),
                     )
-                cval = int(val_tok.value)
-                max_val = (1 << cregs[cname_tok.value]) - 1
-                if cval < 0 or cval > max_val:
+                if cregs[cname_tok.value] != 1:
                     raise FrontendError(
-                        "FRONTEND_VALIDATION_ERROR",
-                        f"Classical comparison value {cval} exceeds {cregs[cname_tok.value]}-bit register range [0, {max_val}]",
+                        "FRONTEND_UNSUPPORTED_QASM",
+                        (
+                            f"Classical register {cname_tok.value!r} has width "
+                            f"{cregs[cname_tok.value]}; 'ltc.cond_clifford' accepts only a "
+                            "single positive i1 operand (declare a 1-bit creg)"
+                        ),
+                        location=_loc(cname_tok.line, cname_tok.col),
+                    )
+                cval = int(val_tok.value)
+                if cval != 1:
+                    raise FrontendError(
+                        "FRONTEND_UNSUPPORTED_QASM",
+                        (
+                            f"Comparison value {cval} in 'if ({cname_tok.value} == {cval})' is "
+                            "unsupported; 'ltc.cond_clifford' accepts only positive single-bit "
+                            "equality '== 1' on an i1 operand"
+                        ),
                         location=_loc(val_tok.line, val_tok.col),
                     )
                 if qname not in qregs:
@@ -623,8 +612,8 @@ def lower_qasm2_to_pbc(
     """Deterministically lower a parsed QasmProgram into a typed PbcCircuit and JSON dict."""
     if (
         not circuit_name
-        or not (circuit_name[0].isalpha() or circuit_name[0] == "_")
-        or not all(ch.isalnum() or ch == "_" for ch in circuit_name)
+        or not _is_ascii_ident_start(circuit_name[0])
+        or not all(_is_ascii_ident_char(ch) for ch in circuit_name)
     ):
         raise FrontendError(
             "FRONTEND_VALIDATION_ERROR",
@@ -708,8 +697,16 @@ def lower_qasm2_to_pbc(
                     )
                 )
         elif isinstance(stmt, QasmIfStmt):
+            if program.cregs.get(stmt.creg) != 1 or stmt.value != 1:
+                raise FrontendError(
+                    "FRONTEND_UNSUPPORTED_QASM",
+                    (
+                        f"Unsupported 'if ({stmt.creg} == {stmt.value})' predicate; "
+                        "'ltc.cond_clifford' requires a 1-bit creg and positive equality '== 1'"
+                    ),
+                    location=_loc(stmt.line, stmt.col),
+                )
             q = q_offsets[stmt.qreg] + stmt.qidx
-            # Anchor feed-forward epoch barrier on the least significant bit of stmt.creg.
             cbit = c_offsets[stmt.creg]
             op_idx = len(ops)
             ops.append(
@@ -750,6 +747,8 @@ def lower_qasm2_to_pbc(
 
 
 __all__ = [
+    "MAX_QASM_INT_DIGITS",
+    "MAX_QASM_REGISTER_SIZE",
     "lower_qasm2_to_pbc",
     "parse_qasm2",
 ]

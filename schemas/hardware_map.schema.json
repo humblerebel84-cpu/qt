@@ -134,7 +134,10 @@
     },
     "sha256Hex": {
       "type": "string",
-      "pattern": "^sha256:[0-9a-f]{64}$"
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
     },
     "defectEnvelope": {
       "type": "object",
@@ -348,7 +351,10 @@
         },
         "template_lut_sym": {
           "type": "string",
-          "pattern": "^[A-Za-z_][A-Za-z0-9_.$]*$"
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.$]*$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
         },
         "template_lut": {
           "type": "array",

@@ -57,23 +57,6 @@ class QasmGateStmt:
 
 
 @dataclass(frozen=True, slots=True)
-class QasmMeasureStmt:
-    qreg: str
-    qidx: int
-    creg: str
-    cidx: int
-    line: int
-    col: int
-
-
-@dataclass(frozen=True, slots=True)
-class QasmBarrierStmt:
-    targets: tuple[tuple[str, int | None], ...]
-    line: int
-    col: int
-
-
-@dataclass(frozen=True, slots=True)
 class QasmIfStmt:
     creg: str
     value: int
@@ -84,7 +67,7 @@ class QasmIfStmt:
     col: int
 
 
-type QasmStatement = QasmRegDecl | QasmGateStmt | QasmMeasureStmt | QasmBarrierStmt | QasmIfStmt
+type QasmStatement = QasmRegDecl | QasmGateStmt | QasmIfStmt
 
 
 @dataclass(frozen=True, slots=True)

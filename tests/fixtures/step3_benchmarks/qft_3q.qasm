@@ -2,7 +2,7 @@ OPENQASM 2.0;
 include "qelib1.inc";
 // Unrolled 3-qubit Clifford+T Quantum Fourier Transform (QFT-3)
 qreg q[3];
-creg c[3];
+creg c0[1];
 
 h q[0];
 t q[1];
@@ -25,6 +25,4 @@ cx q[0], q[2];
 cx q[2], q[0];
 cx q[0], q[2];
 
-measure q[0] -> c[0];
-measure q[1] -> c[1];
-if (c == 1) z q[2];
+if (c0 == 1) z q[2];

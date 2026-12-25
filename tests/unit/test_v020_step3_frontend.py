@@ -6,18 +6,29 @@ import json
 import math
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 from jsonschema import Draft202012Validator
 
+from qt_ltc.cli import main as cli_main_mod
 from qt_ltc.cli.main import main as qt_ltc_main
 from qt_ltc.cli.stress_trace import load_stress_trace_file
 from qt_ltc.core.errors import ErrorCode
 from qt_ltc.core.jcs_hash import JsonValue, sha256_bytes
 from qt_ltc.frontend import (
     FrontendError,
+    PbcCircuit,
+    PbcCodeConvertOp,
+    PbcCondCliffordOp,
+    PbcPatchRotateOp,
+    PbcRemoteSeamMergeOp,
+    PbcTInjectOp,
+    QasmIfStmt,
+    QasmProgram,
+    compile_pbc_to_ltc,
     load_hardware_map_file,
     load_pbc_circuit_file,
     lower_qasm2_to_pbc,
@@ -342,10 +353,13 @@ def test_step3_benchmarks_full_cli_pipeline_matches_frozen_golden(
 
     assert manifest["provenance"] == golden["provenance"]
     assert manifest["source_provenance"] == golden["source_provenance"]
+    assert manifest["default_seam_d"] == golden["default_seam_d"]
+    assert manifest["effective_seam_ds"] == golden["effective_seam_ds"]
     assert manifest["declared_components"] == golden["declared_components"]
     assert manifest["op_counts"] == golden["op_counts"]
     assert manifest["required_pool"] == golden["required_pool"]
     assert manifest["planned_total_latency_cyc"] == golden["planned_total_latency_cyc"]
+    assert validate_pbc_circuit_schema(cast(dict[str, object], _load_json(pbc_p))) == ()
     assert sha256_bytes(raw_mlir_p.read_bytes()) == golden["raw_mlir_sha256"]
     assert sha256_bytes(pbc_p.read_bytes()) == golden["pbc_json_sha256"]
     assert sha256_bytes(trace_p.read_bytes()) == golden["stress_trace_sha256"]
@@ -670,13 +684,12 @@ def test_cli_compile_fail_closed_negative_cases(
         ]
     )
     assert rc_bq == 2
-    assert (
-        json.loads(capsys.readouterr().out)["diagnostics"][0]["code"]
-        == ErrorCode.CLI_IO_ERROR.value
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == (
+        "FRONTEND_UNSUPPORTED_QASM"
     )
     assert not out_bad_q.exists()
 
-    # 5. Schema-invalid PBC JSON fails closed with SCHEMA_VALIDATION_FAILED and zero output
+    # 5. Schema-invalid PBC JSON fails closed with FRONTEND_SCHEMA_ERROR and zero output
     bad_pbc = tmp_path / "bad_pbc.json"
     bad_pbc.write_text(
         '{"schema_version": "pbc_circuit_v1", "ops": []}\n', encoding="utf-8", newline="\n"
@@ -695,13 +708,12 @@ def test_cli_compile_fail_closed_negative_cases(
         ]
     )
     assert rc_bp == 2
-    assert (
-        json.loads(capsys.readouterr().out)["diagnostics"][0]["code"]
-        == ErrorCode.SCHEMA_VALIDATION_FAILED.value
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == (
+        "FRONTEND_SCHEMA_ERROR"
     )
     assert not out_bad_p.exists()
 
-    # 6. Deeply nested JSON fails closed with exit 2 and zero output
+    # 6. Deeply nested JSON fails closed with exit 2 and FRONTEND_PARSE_ERROR/FRONTEND_SCHEMA_ERROR
     deep_pbc = tmp_path / "deep_pbc.json"
     deep_pbc.write_text(
         '{"schema_version": "pbc_circuit_v1", "events": ' + ("[" * 3000) + ("]" * 3000) + "}",
@@ -722,4 +734,699 @@ def test_cli_compile_fail_closed_negative_cases(
         ]
     )
     assert rc_deep == 2
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] in {
+        "FRONTEND_PARSE_ERROR",
+        "FRONTEND_SCHEMA_ERROR",
+    }
     assert not out_deep.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_if_qasm",
+    [
+        "OPENQASM 2.0;\nqreg q[1];\ncreg c[2];\nif (c == 1) z q[0];\n",
+        "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nif (c == 0) z q[0];\n",
+        "OPENQASM 2.0;\nqreg q[1];\ncreg c[2];\nif (c == 2) z q[0];\n",
+        "OPENQASM 2.0;\nqreg q[1];\ncreg c[2];\nif (c == 3) z q[0];\n",
+        "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nif (c == 2) z q[0];\n",
+    ],
+)
+def test_finding1_if_predicate_fails_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_if_qasm: str,
+) -> None:
+    with pytest.raises(FrontendError) as exc_info:
+        parse_qasm2(bad_if_qasm)
+    assert exc_info.value.code == "FRONTEND_UNSUPPORTED_QASM"
+    assert exc_info.value.location is not None
+    assert "line " in exc_info.value.location
+    assert "col " in exc_info.value.location
+
+    qpath = tmp_path / "bad_if.qasm"
+    qpath.write_text(bad_if_qasm, encoding="utf-8", newline="\n")
+    out_dir = tmp_path / "out_bad_if"
+    rc = qt_ltc_main(
+        [
+            "compile",
+            "--qasm",
+            str(qpath),
+            "--hw-map",
+            str(HW_MAP_PATH),
+            "--out-dir",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert rc == 2
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == (
+        "FRONTEND_UNSUPPORTED_QASM"
+    )
+    assert not out_dir.exists()
+
+
+def test_finding1_positive_single_bit_if_and_direct_defense_in_depth() -> None:
+    prog = parse_qasm2("OPENQASM 2.0;\nqreg q[1];\ncreg c0[1];\nif (c0 == 1) z q[0];\n")
+    pbc, pbc_dict = lower_qasm2_to_pbc(prog, circuit_name="single_bit_if", num_components=1)
+    assert validate_pbc_circuit_schema(cast(dict[str, object], pbc_dict)) == ()
+    assert len(pbc.ops) == 1
+    assert isinstance(pbc.ops[0], PbcCondCliffordOp)
+    assert pbc.ops[0].cond_source == "cbit"
+    assert pbc.ops[0].cbit == 0
+    assert len(pbc.epoch_barriers) == 1
+
+    # Direct QasmProgram construction bypassing parse_qasm2 also fails closed.
+    bad_prog = QasmProgram(
+        version="2.0",
+        includes=(),
+        qregs={"q": 1},
+        cregs={"c": 2},
+        statements=(QasmIfStmt(creg="c", value=1, gate="z", qreg="q", qidx=0, line=4, col=1),),
+    )
+    with pytest.raises(FrontendError) as exc_multi:
+        lower_qasm2_to_pbc(bad_prog, circuit_name="bad_multi", num_components=1)
+    assert exc_multi.value.code == "FRONTEND_UNSUPPORTED_QASM"
+
+    bad_pol = QasmProgram(
+        version="2.0",
+        includes=(),
+        qregs={"q": 1},
+        cregs={"c": 1},
+        statements=(QasmIfStmt(creg="c", value=0, gate="z", qreg="q", qidx=0, line=4, col=1),),
+    )
+    with pytest.raises(FrontendError) as exc_pol:
+        lower_qasm2_to_pbc(bad_pol, circuit_name="bad_pol", num_components=1)
+    assert exc_pol.value.code == "FRONTEND_UNSUPPORTED_QASM"
+
+
+@pytest.mark.parametrize(
+    "bad_stmt_qasm",
+    [
+        "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\n",
+        "OPENQASM 2.0;\nqreg q[2];\nbarrier q[0], q[1];\n",
+        "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nh q[0];\nmeasure q[0] -> c[0];\n",
+        "OPENQASM 2.0;\nqreg q[2];\nh q[0];\nbarrier q;\ncx q[0], q[1];\n",
+    ],
+)
+def test_finding2_measure_and_barrier_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_stmt_qasm: str,
+) -> None:
+    with pytest.raises(FrontendError) as exc_info:
+        parse_qasm2(bad_stmt_qasm)
+    assert exc_info.value.code == "FRONTEND_UNSUPPORTED_QASM"
+    assert exc_info.value.location is not None
+    assert "line " in exc_info.value.location
+    assert "col " in exc_info.value.location
+
+    qpath = tmp_path / "unsupported_stmt.qasm"
+    qpath.write_text(bad_stmt_qasm, encoding="utf-8", newline="\n")
+    out_dir = tmp_path / "out_unsupported_stmt"
+    rc = qt_ltc_main(
+        [
+            "compile",
+            "--qasm",
+            str(qpath),
+            "--hw-map",
+            str(HW_MAP_PATH),
+            "--out-dir",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert rc == 2
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == (
+        "FRONTEND_UNSUPPORTED_QASM"
+    )
+    assert not out_dir.exists()
+
+
+def test_finding3_code_convert_src_d_chain_validation() -> None:
+    hw = load_hardware_map_file(HW_MAP_PATH)
+
+    bad_initial = PbcCircuit(
+        schema_version="pbc_circuit_v1",
+        circuit_name="bad_src_d",
+        num_qubits=1,
+        num_cbits=0,
+        qubit_components=(0,),
+        ops=(
+            PbcCodeConvertOp(
+                op="code_convert",
+                qubit=0,
+                src_d=5,
+                dst_d=9,
+                dst_orient="zx",
+                branch_class="pauli_deferred",
+            ),
+        ),
+    )
+    with pytest.raises(FrontendError) as exc_init:
+        compile_pbc_to_ltc(bad_initial, hw)
+    assert exc_init.value.code == "FRONTEND_VALIDATION_ERROR"
+    assert "src_d=5" in exc_init.value.reason
+    assert "d=7" in exc_init.value.reason
+
+    bad_chained = PbcCircuit(
+        schema_version="pbc_circuit_v1",
+        circuit_name="bad_chain",
+        num_qubits=1,
+        num_cbits=0,
+        qubit_components=(0,),
+        ops=(
+            PbcCodeConvertOp(
+                op="code_convert",
+                qubit=0,
+                src_d=7,
+                dst_d=9,
+                dst_orient="zx",
+                branch_class="pauli_deferred",
+            ),
+            PbcCodeConvertOp(
+                op="code_convert",
+                qubit=0,
+                src_d=7,
+                dst_d=7,
+                dst_orient="xz",
+                branch_class="pauli_deferred",
+            ),
+        ),
+    )
+    with pytest.raises(FrontendError) as exc_chain:
+        compile_pbc_to_ltc(bad_chained, hw)
+    assert exc_chain.value.code == "FRONTEND_VALIDATION_ERROR"
+    assert "src_d=7" in exc_chain.value.reason
+    assert "d=9" in exc_chain.value.reason
+
+    # Valid round-trip conversion chain succeeds.
+    good_chain = PbcCircuit(
+        schema_version="pbc_circuit_v1",
+        circuit_name="good_chain",
+        num_qubits=2,
+        num_cbits=0,
+        qubit_components=(0, 1),
+        ops=(
+            PbcCodeConvertOp(
+                op="code_convert",
+                qubit=0,
+                src_d=7,
+                dst_d=9,
+                dst_orient="zx",
+                branch_class="pauli_deferred",
+            ),
+            PbcCodeConvertOp(
+                op="code_convert",
+                qubit=0,
+                src_d=9,
+                dst_d=7,
+                dst_orient="xz",
+                branch_class="pauli_deferred",
+            ),
+            PbcRemoteSeamMergeOp(
+                op="remote_seam_merge",
+                control_qubit=0,
+                target_qubit=1,
+                seam_d=7,
+                branch_class="hard_barrier",
+            ),
+        ),
+    )
+    artifacts = compile_pbc_to_ltc(good_chain, hw)
+    assert "ltc.code_convert" in artifacts.raw_mlir_text
+
+
+def test_finding4_t_inject_result_cbit_ssa_linkage_and_stray_cbit_rejected(
+    tmp_path: Path,
+) -> None:
+    hw = load_hardware_map_file(HW_MAP_PATH)
+
+    # cbit=0 is written by t_inject before being read -> NO %c_0 external param;
+    # cbit=1 is never written -> allocates external %c_1 : i1 param.
+    # Also exercise reading the same last_t_inject i1 SSA value twice.
+    circuit = PbcCircuit(
+        schema_version="pbc_circuit_v1",
+        circuit_name="t_cbit_link",
+        num_qubits=1,
+        num_cbits=2,
+        qubit_components=(0,),
+        ops=(
+            PbcTInjectOp(op="t_inject", qubit=0, result_cbit=0, branch_class="hard_barrier"),
+            PbcCondCliffordOp(
+                op="cond_clifford",
+                qubit=0,
+                gate="S",
+                cond_source="last_t_inject",
+                branch_class="hard_barrier",
+            ),
+            PbcCondCliffordOp(
+                op="cond_clifford",
+                qubit=0,
+                gate="Y",
+                cond_source="last_t_inject",
+                branch_class="hard_barrier",
+            ),
+            PbcCondCliffordOp(
+                op="cond_clifford",
+                qubit=0,
+                gate="Z",
+                cond_source="cbit",
+                cbit=0,
+                branch_class="hard_barrier",
+            ),
+            PbcCondCliffordOp(
+                op="cond_clifford",
+                qubit=0,
+                gate="X",
+                cond_source="cbit",
+                cbit=1,
+                branch_class="hard_barrier",
+            ),
+        ),
+    )
+    artifacts = compile_pbc_to_ltc(circuit, hw)
+    raw_lines = artifacts.raw_mlir_text.splitlines()
+    bb0_line = next(line.strip() for line in raw_lines if line.strip().startswith("^bb0("))
+    # Exactly one external i1 param (for unwritten cbit=1); no external param for cbit=0.
+    assert bb0_line.count(": i1") == 1
+    ext_param_ssa = bb0_line.split(": i1")[0].rsplit("%", 1)[1].strip()
+    ext_param_tok = f"%{ext_param_ssa}"
+    t_inj_raw = next(line.strip() for line in raw_lines if '"ltc.t_inject"' in line)
+    t_bit_tok = t_inj_raw.split(" = ")[0].split(",")[1].strip()
+    cond_raw = [line.strip() for line in raw_lines if '"ltc.cond_clifford"' in line]
+    assert len(cond_raw) == 4
+    assert f", {t_bit_tok})" in cond_raw[0]
+    assert f", {t_bit_tok})" in cond_raw[1]
+    assert f", {t_bit_tok})" in cond_raw[2]
+    assert f", {ext_param_tok})" in cond_raw[3]
+
+    # Admit through the real pipeline and inspect emitted QIR .ll.
+    cdir = tmp_path / "compile"
+    adir = tmp_path / "admit"
+    cdir.mkdir()
+    raw_mlir = cdir / "t_cbit_link_raw.mlir"
+    raw_mlir.write_text(artifacts.raw_mlir_text, encoding="utf-8", newline="\n")
+    (cdir / "cat.json").write_text(artifacts.catalog_json_text, encoding="utf-8", newline="\n")
+    (cdir / "bud.json").write_text(artifacts.budget_json_text, encoding="utf-8", newline="\n")
+    (cdir / "pol.json").write_text(artifacts.policy_json_text, encoding="utf-8", newline="\n")
+    (cdir / "stl.json").write_text(artifacts.stall_json_text, encoding="utf-8", newline="\n")
+    assert (
+        qt_ltc_main(
+            [
+                "admit",
+                "--circuit",
+                str(raw_mlir),
+                "--catalog",
+                str(cdir / "cat.json"),
+                "--budget",
+                str(cdir / "bud.json"),
+                "--policy",
+                str(cdir / "pol.json"),
+                "--stall",
+                str(cdir / "stl.json"),
+                "--out-dir",
+                str(adir),
+                "--artifact-scope",
+                "mlir_and_qir",
+            ]
+        )
+        == 0
+    )
+    ll_lines = (adir / "t_cbit_link_raw.ll").read_text(encoding="utf-8").splitlines()
+    def_line = next(line for line in ll_lines if line.startswith("define void @t_cbit_link("))
+    # Exactly one i1 parameter (for unwritten cbit=1); no external param for cbit=0.
+    assert def_line.count("i1 ") == 1
+    ext_cbit_ssa = def_line.split("i1 ")[1].split(",")[0].split(")")[0].strip()
+    t_inj_line = next(line for line in ll_lines if "@__quantum__ltc__t_inject(" in line)
+    t_bit_ssa = t_inj_line.split(" = ")[0].strip()
+    cond_z_line = next(line for line in ll_lines if "@__quantum__ltc__cond_z(" in line)
+    cond_x_line = next(line for line in ll_lines if "@__quantum__ltc__cond_x(" in line)
+    assert f"i1 {t_bit_ssa})" in cond_z_line
+    assert f"i1 {ext_cbit_ssa})" in cond_x_line
+
+    # Read-before-write-then-read binds external %c_0 first, then %tbit_* after t_inject.
+    rbw_circuit = PbcCircuit(
+        schema_version="pbc_circuit_v1",
+        circuit_name="t_cbit_rbw",
+        num_qubits=1,
+        num_cbits=1,
+        qubit_components=(0,),
+        ops=(
+            PbcCondCliffordOp(
+                op="cond_clifford",
+                qubit=0,
+                gate="X",
+                cond_source="cbit",
+                cbit=0,
+                branch_class="hard_barrier",
+            ),
+            PbcTInjectOp(op="t_inject", qubit=0, result_cbit=0, branch_class="hard_barrier"),
+            PbcCondCliffordOp(
+                op="cond_clifford",
+                qubit=0,
+                gate="Z",
+                cond_source="cbit",
+                cbit=0,
+                branch_class="hard_barrier",
+            ),
+        ),
+    )
+    rbw_lines = compile_pbc_to_ltc(rbw_circuit, hw).raw_mlir_text.splitlines()
+    rbw_bb0 = next(line.strip() for line in rbw_lines if line.strip().startswith("^bb0("))
+    assert rbw_bb0.count(": i1") == 1
+    rbw_ext_tok = "%" + rbw_bb0.split(": i1")[0].rsplit("%", 1)[1].strip()
+    rbw_t_inj = next(line.strip() for line in rbw_lines if '"ltc.t_inject"' in line)
+    rbw_t_bit_tok = rbw_t_inj.split(" = ")[0].split(",")[1].strip()
+    cond_lines = [line.strip() for line in rbw_lines if '"ltc.cond_clifford"' in line]
+    assert len(cond_lines) == 2
+    assert f", {rbw_ext_tok})" in cond_lines[0]
+    assert f", {rbw_t_bit_tok})" in cond_lines[1]
+
+    # Stray cbit supplied alongside cond_source='last_t_inject' is rejected.
+    base_pbc = cast(dict[str, Any], copy.deepcopy(_load_json(BENCH_DIR / "pbc_five_op.json")))
+    base_pbc["ops"][6]["cbit"] = 0
+    bad_p = tmp_path / "stray_cbit.json"
+    bad_p.write_text(json.dumps(base_pbc), encoding="utf-8", newline="\n")
+    with pytest.raises(FrontendError) as exc_stray:
+        load_pbc_circuit_file(bad_p)
+    assert exc_stray.value.code == "FRONTEND_VALIDATION_ERROR"
+
+
+def test_finding5_ascii_identifiers_and_emitted_pbc_schema_validation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prog = parse_qasm2("OPENQASM 2.0;\nqreg q[1];\nh q[0];\n")
+    for bad_name in ("é", "qft\n", "9bad"):
+        with pytest.raises(FrontendError) as exc_name:
+            lower_qasm2_to_pbc(prog, circuit_name=bad_name, num_components=1)
+        assert exc_name.value.code == "FRONTEND_VALIDATION_ERROR"
+
+    for bad_qasm in (
+        "OPENQASM 2.0;\nqreg é[2];\nh é[0];\n",
+        "OPENQASM 2.0;\nqreg q[٣];\nh q[0];\n",
+    ):
+        with pytest.raises(FrontendError) as exc_lex:
+            parse_qasm2(bad_qasm)
+        assert exc_lex.value.code == "FRONTEND_PARSE_ERROR"
+
+    uni_file = tmp_path / "é.qasm"
+    uni_file.write_text("OPENQASM 2.0;\nqreg q[1];\nh q[0];\n", encoding="utf-8", newline="\n")
+    out_uni = tmp_path / "out_uni"
+    rc_uni = qt_ltc_main(
+        [
+            "compile",
+            "--qasm",
+            str(uni_file),
+            "--hw-map",
+            str(HW_MAP_PATH),
+            "--out-dir",
+            str(out_uni),
+            "--json",
+        ]
+    )
+    assert rc_uni == 2
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == (
+        "FRONTEND_VALIDATION_ERROR"
+    )
+    assert not out_uni.exists()
+
+    # Direct compile_pbc_to_ltc rejects schema-invalid emitted PBC (e.g., trailing newline).
+    hw = load_hardware_map_file(HW_MAP_PATH)
+    bad_circuit = PbcCircuit(
+        schema_version="pbc_circuit_v1",
+        circuit_name="abc\n",
+        num_qubits=1,
+        num_cbits=0,
+        qubit_components=(0,),
+        ops=(PbcPatchRotateOp(op="patch_rotate", qubit=0, branch_class="pauli_deferred"),),
+    )
+    with pytest.raises(FrontendError) as exc_emitted:
+        compile_pbc_to_ltc(bad_circuit, hw)
+    assert exc_emitted.value.code == "FRONTEND_SCHEMA_ERROR"
+
+
+def test_finding6_trailing_newline_rejected_by_step3_schemas() -> None:
+    base_pbc = cast(dict[str, Any], copy.deepcopy(_load_json(BENCH_DIR / "pbc_five_op.json")))
+    for suffix in ("\n", "\r"):
+        mut_pbc = copy.deepcopy(base_pbc)
+        mut_pbc["circuit_name"] = f"abc{suffix}"
+        diags = validate_pbc_circuit_schema(mut_pbc)
+        assert len(diags) >= 1
+        assert diags[0].code == ErrorCode.SCHEMA_VALIDATION_FAILED
+
+    base_hw = cast(dict[str, Any], copy.deepcopy(_load_json(HW_MAP_PATH)))
+    for suffix in ("\n", "\r"):
+        mut_hash = copy.deepcopy(base_hw)
+        mut_hash["catalog"]["7"]["profile"]["profile_hash"] = f"sha256:{'a' * 64}{suffix}"
+        diags_h = validate_hardware_map_schema(mut_hash)
+        assert len(diags_h) >= 1
+        assert diags_h[0].code == ErrorCode.SCHEMA_VALIDATION_FAILED
+
+        mut_sym = copy.deepcopy(base_hw)
+        mut_sym["catalog"]["7"]["template_lut_sym"] = f"lut_ok{suffix}"
+        diags_s = validate_hardware_map_schema(mut_sym)
+        assert len(diags_s) >= 1
+        assert diags_s[0].code == ErrorCode.SCHEMA_VALIDATION_FAILED
+
+    mut_at_sym = copy.deepcopy(base_hw)
+    mut_at_sym["catalog"]["7"]["template_lut_sym"] = "@lut\n"
+    diags_at = validate_hardware_map_schema(mut_at_sym)
+    assert len(diags_at) >= 1
+    assert diags_at[0].code == ErrorCode.SCHEMA_VALIDATION_FAILED
+
+
+def test_finding7_bounded_literals_register_sizes_and_huge_json_ints(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for huge_lit in ("9" * 5000, "12345678901234567", "9007199254740992"):
+        with pytest.raises(FrontendError) as exc_lit:
+            parse_qasm2(f"OPENQASM 2.0;\nqreg q[{huge_lit}];\nh q[0];\n")
+        assert exc_lit.value.code == "FRONTEND_PARSE_ERROR"
+        assert exc_lit.value.location is not None
+        assert "line " in exc_lit.value.location
+        assert "col " in exc_lit.value.location
+
+    for oversized_reg in ("qreg q[10000];", "creg c[4097];"):
+        with pytest.raises(FrontendError) as exc_reg:
+            parse_qasm2(f"OPENQASM 2.0;\nqreg ok[1];\n{oversized_reg}\nh ok[0];\n")
+        assert exc_reg.value.code == "FRONTEND_VALIDATION_ERROR"
+        assert exc_reg.value.location is not None
+
+    huge_pbc = tmp_path / "huge_int_pbc.json"
+    huge_pbc.write_text(
+        f'{{"schema_version": "pbc_circuit_v1", "num_qubits": {"9" * 5000}}}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    with pytest.raises(FrontendError) as exc_hpbc:
+        load_pbc_circuit_file(huge_pbc)
+    assert exc_hpbc.value.code == "FRONTEND_SCHEMA_ERROR"
+
+    huge_hw = tmp_path / "huge_int_hw.json"
+    huge_hw.write_text(
+        f'{{"schema_version": "hardware_map_v1", "target_distance": {"9" * 5000}}}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    with pytest.raises(FrontendError) as exc_hhw:
+        load_hardware_map_file(huge_hw)
+    assert exc_hhw.value.code == "FRONTEND_SCHEMA_ERROR"
+
+    out_huge = tmp_path / "out_huge"
+    rc_huge = qt_ltc_main(
+        [
+            "compile",
+            "--pbc",
+            str(huge_pbc),
+            "--hw-map",
+            str(HW_MAP_PATH),
+            "--out-dir",
+            str(out_huge),
+            "--json",
+        ]
+    )
+    assert rc_huge == 2
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == (
+        "FRONTEND_SCHEMA_ERROR"
+    )
+    assert not out_huge.exists()
+
+
+def test_finding8_seam_d_matches_target_distance_and_manifest_reports_effective_seams(
+    tmp_path: Path,
+) -> None:
+    bad_hw_dict = cast(dict[str, Any], copy.deepcopy(_load_json(HW_MAP_PATH)))
+    bad_hw_dict["seam_d"] = 5
+    bad_hw_path = tmp_path / "bad_seam_hw.json"
+    bad_hw_path.write_text(json.dumps(bad_hw_dict), encoding="utf-8", newline="\n")
+    with pytest.raises(FrontendError) as exc_hw:
+        load_hardware_map_file(bad_hw_path)
+    assert exc_hw.value.code == "FRONTEND_VALIDATION_ERROR"
+
+    hw = load_hardware_map_file(HW_MAP_PATH)
+    with pytest.raises(FrontendError) as exc_low:
+        compile_pbc_to_ltc(
+            PbcCircuit(
+                schema_version="pbc_circuit_v1",
+                circuit_name="seam_mismatch",
+                num_qubits=1,
+                num_cbits=0,
+                qubit_components=(0,),
+                ops=(PbcPatchRotateOp(op="patch_rotate", qubit=0, branch_class="pauli_deferred"),),
+            ),
+            replace(hw, seam_d=5),
+        )
+    assert exc_low.value.code == "FRONTEND_VALIDATION_ERROR"
+
+    # Circuit with no remote_seam_merge reports effective_seam_ds == [].
+    no_seam = compile_pbc_to_ltc(
+        PbcCircuit(
+            schema_version="pbc_circuit_v1",
+            circuit_name="no_seam",
+            num_qubits=1,
+            num_cbits=0,
+            qubit_components=(0,),
+            ops=(PbcPatchRotateOp(op="patch_rotate", qubit=0, branch_class="pauli_deferred"),),
+        ),
+        hw,
+    )
+    assert no_seam.manifest_dict["default_seam_d"] == 7
+    assert no_seam.manifest_dict["effective_seam_ds"] == []
+
+    # Circuit converting both qubits 7->9 and merging at seam_d=9 reports effective_seam_ds == [9].
+    seam9 = compile_pbc_to_ltc(
+        PbcCircuit(
+            schema_version="pbc_circuit_v1",
+            circuit_name="seam9",
+            num_qubits=2,
+            num_cbits=0,
+            qubit_components=(0, 1),
+            ops=(
+                PbcCodeConvertOp(
+                    op="code_convert",
+                    qubit=0,
+                    src_d=7,
+                    dst_d=9,
+                    dst_orient="xz",
+                    branch_class="pauli_deferred",
+                ),
+                PbcCodeConvertOp(
+                    op="code_convert",
+                    qubit=1,
+                    src_d=7,
+                    dst_d=9,
+                    dst_orient="xz",
+                    branch_class="pauli_deferred",
+                ),
+                PbcRemoteSeamMergeOp(
+                    op="remote_seam_merge",
+                    control_qubit=0,
+                    target_qubit=1,
+                    seam_d=9,
+                    branch_class="hard_barrier",
+                ),
+            ),
+        ),
+        hw,
+    )
+    assert seam9.manifest_dict["default_seam_d"] == 7
+    assert seam9.manifest_dict["effective_seam_ds"] == [9]
+
+
+def test_finding9_cli_error_codes_and_compile_write_error_message(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = capsys.readouterr()
+
+    # FRONTEND_PARSE_ERROR
+    parse_q = tmp_path / "missing_semi.qasm"
+    parse_q.write_text("OPENQASM 2.0;\nqreg q[1];\nh q[0]\n", encoding="utf-8", newline="\n")
+    assert (
+        qt_ltc_main(
+            [
+                "compile",
+                "--qasm",
+                str(parse_q),
+                "--hw-map",
+                str(HW_MAP_PATH),
+                "--out-dir",
+                str(tmp_path / "o1"),
+                "--json",
+            ]
+        )
+        == 2
+    )
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == ("FRONTEND_PARSE_ERROR")
+
+    # FRONTEND_VALIDATION_ERROR
+    val_q = tmp_path / "big_qreg.qasm"
+    val_q.write_text("OPENQASM 2.0;\nqreg q[10000];\nh q[0];\n", encoding="utf-8", newline="\n")
+    assert (
+        qt_ltc_main(
+            [
+                "compile",
+                "--qasm",
+                str(val_q),
+                "--hw-map",
+                str(HW_MAP_PATH),
+                "--out-dir",
+                str(tmp_path / "o2"),
+                "--json",
+            ]
+        )
+        == 2
+    )
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == (
+        "FRONTEND_VALIDATION_ERROR"
+    )
+
+    # Genuine JSON decode error -> CLI_IO_ERROR
+    bad_json = tmp_path / "malformed.json"
+    bad_json.write_text("{bad json", encoding="utf-8", newline="\n")
+    assert (
+        qt_ltc_main(
+            [
+                "compile",
+                "--pbc",
+                str(bad_json),
+                "--hw-map",
+                str(HW_MAP_PATH),
+                "--out-dir",
+                str(tmp_path / "o3"),
+                "--json",
+            ]
+        )
+        == 2
+    )
+    assert (
+        json.loads(capsys.readouterr().out)["diagnostics"][0]["code"]
+        == ErrorCode.CLI_IO_ERROR.value
+    )
+
+    # Compile write failure reports "compile output" and rolls back cleanly.
+    def _fail_write(path: Path, payload: bytes) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(cli_main_mod, "_atomic_write_bytes", _fail_write)
+    out_fail = tmp_path / "out_write_fail"
+    rc_w = qt_ltc_main(
+        [
+            "compile",
+            "--pbc",
+            str(BENCH_DIR / "pbc_five_op.json"),
+            "--hw-map",
+            str(HW_MAP_PATH),
+            "--out-dir",
+            str(out_fail),
+            "--json",
+        ]
+    )
+    assert rc_w == 2
+    diag = json.loads(capsys.readouterr().out)["diagnostics"][0]
+    assert diag["code"] == ErrorCode.CLI_IO_ERROR.value
+    assert "Failed to write compile output" in diag["message"]
+    assert not out_fail.exists()

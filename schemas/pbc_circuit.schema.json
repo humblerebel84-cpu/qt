@@ -18,7 +18,10 @@
     },
     "circuit_name": {
       "type": "string",
-      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
     },
     "num_qubits": {
       "$ref": "#/$defs/posInt"
