@@ -177,29 +177,76 @@ def _find_nonfinite_float_path(value: object, location: str) -> str | None:
     return None
 
 
+def _validate_finite_schema(
+    payload: Mapping[str, object],
+    *,
+    schema_name: str,
+    explicit_path: Path | None,
+    root_loc: str,
+    nonfinite_message: str,
+) -> tuple[Diagnostic, ...]:
+    bad_loc = _find_nonfinite_float_path(payload, root_loc)
+    if bad_loc is not None:
+        return (
+            Diagnostic(
+                code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+                invariant="SCHEMA",
+                message=nonfinite_message,
+                location=bad_loc,
+            ),
+        )
+    diag = _validate_with_schema(
+        payload,
+        schema_name=schema_name,
+        explicit_path=explicit_path,
+        root_loc=root_loc,
+    )
+    return () if diag is None else (diag,)
+
+
 def validate_stress_trace_schema(
     payload: Mapping[str, object],
     *,
     schema_path: Path | None = None,
 ) -> tuple[Diagnostic, ...]:
     """Validate a stress-trace dictionary against sim_stress_trace.schema.json."""
-    bad_loc = _find_nonfinite_float_path(payload, "sim_stress_trace")
-    if bad_loc is not None:
-        return (
-            Diagnostic(
-                code=ErrorCode.SCHEMA_VALIDATION_FAILED,
-                invariant="SCHEMA",
-                message="Non-finite float value is forbidden in stress trace",
-                location=bad_loc,
-            ),
-        )
-    diag = _validate_with_schema(
+    return _validate_finite_schema(
         payload,
         schema_name="sim_stress_trace.schema.json",
         explicit_path=schema_path,
         root_loc="sim_stress_trace",
+        nonfinite_message="Non-finite float value is forbidden in stress trace",
     )
-    return () if diag is None else (diag,)
+
+
+def validate_pbc_circuit_schema(
+    payload: Mapping[str, object],
+    *,
+    schema_path: Path | None = None,
+) -> tuple[Diagnostic, ...]:
+    """Validate a PBC circuit dictionary against pbc_circuit.schema.json."""
+    return _validate_finite_schema(
+        payload,
+        schema_name="pbc_circuit.schema.json",
+        explicit_path=schema_path,
+        root_loc="pbc_circuit",
+        nonfinite_message="Non-finite float value is forbidden in PBC circuit",
+    )
+
+
+def validate_hardware_map_schema(
+    payload: Mapping[str, object],
+    *,
+    schema_path: Path | None = None,
+) -> tuple[Diagnostic, ...]:
+    """Validate a hardware-map dictionary against hardware_map.schema.json."""
+    return _validate_finite_schema(
+        payload,
+        schema_name="hardware_map.schema.json",
+        explicit_path=schema_path,
+        root_loc="hardware_map",
+        nonfinite_message="Non-finite float value is forbidden in hardware map",
+    )
 
 
 def validate_qir_projection_schema(

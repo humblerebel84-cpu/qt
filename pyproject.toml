@@ -39,6 +39,7 @@ packages = [
     "qt_ltc.admission",
     "qt_ltc.cli",
     "qt_ltc.core",
+    "qt_ltc.frontend",
     "qt_ltc.physics",
     "qt_ltc.qir",
     "qt_ltc.sim",

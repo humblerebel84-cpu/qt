@@ -1,0 +1,226 @@
+{
+  "qft_3q": {
+    "provenance": "synthetic",
+    "source_provenance": "qasm2_lowered",
+    "declared_components": [
+      0,
+      1
+    ],
+    "op_counts": {
+      "code_convert": 0,
+      "patch_rotate": 4,
+      "remote_seam_merge": 7,
+      "t_inject": 6,
+      "cond_clifford": 7
+    },
+    "required_pool": 637,
+    "planned_total_latency_cyc": 210,
+    "raw_mlir_sha256": "sha256:cad6dd7635704e8ab6a6f4a9839a4903a155fa2500ae3da615067035391943ed",
+    "pbc_json_sha256": "sha256:0206fe00ffcaed99b174ee69d2f2b66f431fd3abf51a3ec5f550e271dca12b13",
+    "stress_trace_sha256": "sha256:1143f5779965476acf9c60d32d9306aeb472d529aa61b51d8eff030cd138a628",
+    "admitted_mlir_sha256": "sha256:c54e797cca312847d15aa640b75d84ba3e06f7e2ddb05a0f58058d9ab34f2f72",
+    "witness_file_sha256": "sha256:27a35b40aa0346026097afa341f97d88f185e64076d6b7cd7a097a0282d1378d",
+    "witness_hash": "sha256:79e8a2fb11053c92395b082a0381b3ba3a4fb0255d2a87af0105099e6b534e50",
+    "verified_ir_hash": "sha256:b254fa8c684f530dfb3a98288789556556f329cef11ad03820b043859e7788f4",
+    "verified_qir_hash": "sha256:f1432b54cbd4372661d0a68d22657b6f4db91485d1379a41bca1c083ee5393ae",
+    "qir_ll_sha256": "sha256:23181ddefbd28c9eb53485d935184b35f356a71f0f694de91d14703f130d678b",
+    "qir_bc_sha256": "sha256:6cf39d6cb65b2247ce6dbe0b84945f4acd6f3b062c91b14a1337f7ca7bdc4123",
+    "qir_canonical_hash": "sha256:f1432b54cbd4372661d0a68d22657b6f4db91485d1379a41bca1c083ee5393ae",
+    "program_eps_suffix_entry": 0.0003808,
+    "eps_wc": 0.0005208,
+    "eps_slack": 0.0094792,
+    "T_prog_cyc": 210,
+    "sim_verdict": "PASS",
+    "sim_total_cycles": 218,
+    "sim_eps_remaining_final": 0.00961420000000016,
+    "sim_accumulated_hazards": 0.00038579999999984555,
+    "epochs_committed": 1,
+    "guard_violations": [],
+    "final_component_states": [
+      {
+        "component_id": 0,
+        "state": "RUNNING",
+        "eps_remaining": 0.00961420000000016,
+        "active_template_id": 1,
+        "p_cyc": 1e-07,
+        "eps_suffix": 0.0
+      },
+      {
+        "component_id": 1,
+        "state": "RUNNING",
+        "eps_remaining": 0.00961420000000016,
+        "active_template_id": 1,
+        "p_cyc": 1e-07,
+        "eps_suffix": 0.0
+      }
+    ]
+  },
+  "adder_4q": {
+    "provenance": "synthetic",
+    "source_provenance": "qasm2_lowered",
+    "declared_components": [
+      0,
+      1
+    ],
+    "op_counts": {
+      "code_convert": 0,
+      "patch_rotate": 3,
+      "remote_seam_merge": 9,
+      "t_inject": 8,
+      "cond_clifford": 9
+    },
+    "required_pool": 819,
+    "planned_total_latency_cyc": 259,
+    "raw_mlir_sha256": "sha256:5ea756a5ba85159ea2218b2d2a4c44b7d9202c51e8725d6d284f271e667be095",
+    "pbc_json_sha256": "sha256:c289f4db3f2538f477ebc57e83a3c1e80ec36cebb904f91f433a3d3ca8cf73d7",
+    "stress_trace_sha256": "sha256:6d7fb51b5f4a191fa44cabb95f7bed829464012c3343f7623b5c1538373b21ad",
+    "admitted_mlir_sha256": "sha256:c2aa610e739887e84d52d29e4030af9e204ec3076ac72ecc5737b97f7c927eea",
+    "witness_file_sha256": "sha256:20092fd37a36d12d5b140f8369cb2e157e7fb554889a4e49cdf83493f183ac92",
+    "witness_hash": "sha256:031f2adff583fa342e56df298bafbc693ea8fee1bf70c2ecc84065224dcb1419",
+    "verified_ir_hash": "sha256:3305427f33e2f174b87963ce32b5a385df6db02a1e1144c67fae7becdeff3d85",
+    "verified_qir_hash": "sha256:e649861fc985591b75139c1d6ab7ed4a5c1b283298adb32da0192ed5d359cf01",
+    "qir_ll_sha256": "sha256:3759096296b3ec4cdd4a8037b45cc69186f7c8da59639c6c30bbb24a1437fa32",
+    "qir_bc_sha256": "sha256:48988dad8527a37775ab483c2f5ffa1b16a40a9c4aacdac628c2efc5cd88c382",
+    "qir_canonical_hash": "sha256:e649861fc985591b75139c1d6ab7ed4a5c1b283298adb32da0192ed5d359cf01",
+    "program_eps_suffix_entry": 0.0004796,
+    "eps_wc": 0.0006196,
+    "eps_slack": 0.0093804,
+    "T_prog_cyc": 259,
+    "sim_verdict": "PASS",
+    "sim_total_cycles": 267,
+    "sim_eps_remaining_final": 0.009515400000000198,
+    "sim_accumulated_hazards": 0.00048459999999980963,
+    "epochs_committed": 1,
+    "guard_violations": [],
+    "final_component_states": [
+      {
+        "component_id": 0,
+        "state": "RUNNING",
+        "eps_remaining": 0.009515400000000198,
+        "active_template_id": 1,
+        "p_cyc": 1e-07,
+        "eps_suffix": 0.0
+      },
+      {
+        "component_id": 1,
+        "state": "RUNNING",
+        "eps_remaining": 0.009515400000000198,
+        "active_template_id": 1,
+        "p_cyc": 1e-07,
+        "eps_suffix": 0.0
+      }
+    ]
+  },
+  "ising_3q": {
+    "provenance": "synthetic",
+    "source_provenance": "qasm2_lowered",
+    "declared_components": [
+      0,
+      1
+    ],
+    "op_counts": {
+      "code_convert": 0,
+      "patch_rotate": 6,
+      "remote_seam_merge": 4,
+      "t_inject": 5,
+      "cond_clifford": 6
+    },
+    "required_pool": 364,
+    "planned_total_latency_cyc": 182,
+    "raw_mlir_sha256": "sha256:051e39b97500399d8df514e462dd2205c8243f085253fdd7fa58896b58046ba8",
+    "pbc_json_sha256": "sha256:0f4c7108c8c2a4923e4f1789fa59a4f1d6b39de55fc53c354cb483ed320c10b3",
+    "stress_trace_sha256": "sha256:870fd54bf3a5dc6280d910e86cc0ff7dbf2efd61555447d74326ff33e4b26c63",
+    "admitted_mlir_sha256": "sha256:c7f7eef471f0f747c593f34c99ff1a7db4c8d75196993b5e03b8e32efc4b4595",
+    "witness_file_sha256": "sha256:0de85aba4c710cbeb79fb511babc72ce3422114cbaa2239d841caa70eb280f7d",
+    "witness_hash": "sha256:d5ce3b73e63e76e603e51ce8cedc44420ca3b3b3b40f5e0b6e4a29201869d6d1",
+    "verified_ir_hash": "sha256:73b3f6d3aa717184246ec0a134242c069443d93030395d2a5b3851daf9da8461",
+    "verified_qir_hash": "sha256:5c6bf881d5962b1d845c0ce66216839636c81a1ebde32055fa3945e2b7ae429f",
+    "qir_ll_sha256": "sha256:e7fcc16d35c6037b4e4b23761f2a9767aad44a5f13411c20aedf0025d525bc28",
+    "qir_bc_sha256": "sha256:dfc9e803bc3fcb6400ca8d646678898650c4a1207ff8841c1379921748b480e8",
+    "qir_canonical_hash": "sha256:5c6bf881d5962b1d845c0ce66216839636c81a1ebde32055fa3945e2b7ae429f",
+    "program_eps_suffix_entry": 0.00028820000000000007,
+    "eps_wc": 0.0004282000000000001,
+    "eps_slack": 0.0095718,
+    "T_prog_cyc": 182,
+    "sim_verdict": "PASS",
+    "sim_total_cycles": 190,
+    "sim_eps_remaining_final": 0.009706800000000135,
+    "sim_accumulated_hazards": 0.0002931999999998662,
+    "epochs_committed": 1,
+    "guard_violations": [],
+    "final_component_states": [
+      {
+        "component_id": 0,
+        "state": "RUNNING",
+        "eps_remaining": 0.009706800000000135,
+        "active_template_id": 1,
+        "p_cyc": 1e-07,
+        "eps_suffix": 0.0
+      },
+      {
+        "component_id": 1,
+        "state": "RUNNING",
+        "eps_remaining": 0.009706800000000135,
+        "active_template_id": 1,
+        "p_cyc": 1e-07,
+        "eps_suffix": 0.0
+      }
+    ]
+  },
+  "pbc_five_op": {
+    "provenance": "synthetic",
+    "source_provenance": "pbc_direct",
+    "declared_components": [
+      0,
+      1
+    ],
+    "op_counts": {
+      "code_convert": 2,
+      "patch_rotate": 2,
+      "remote_seam_merge": 1,
+      "t_inject": 1,
+      "cond_clifford": 2
+    },
+    "required_pool": 91,
+    "planned_total_latency_cyc": 63,
+    "raw_mlir_sha256": "sha256:05f3fdafc8488df14f7e345c9d9097bf829fc951a5f2f385eecf36599c763adf",
+    "pbc_json_sha256": "sha256:10d5eaafb093e2269618eed4fa13f541ae57817c64eba70e8f15d2b2602f0704",
+    "stress_trace_sha256": "sha256:3c225061c47eb75aefb035dda1386680acd5a4cf4be37a0c7e01652f73825e9d",
+    "admitted_mlir_sha256": "sha256:61bda748a6874345917f90eed2fbc97a6e5296ec244c4659b7ec62a393abf7b5",
+    "witness_file_sha256": "sha256:abfb5e4b2da87a8512b1f5fcda697c0e4cef8e2006dd8fe99242d15971f1545a",
+    "witness_hash": "sha256:e94909c1f27e3f32b6197a5b6fe69ff526a9d4634db1493b533ee6fd5a7dfdc1",
+    "verified_ir_hash": "sha256:fe92e3c67d69312f15575572f0affc56c6b5721abaa137dda25e947af47fbe9d",
+    "verified_qir_hash": "sha256:b23a80bfc5d7832547dcd03b56a335ca79bdeb28c54b1d21b9bf2d294aad579a",
+    "qir_ll_sha256": "sha256:3168d7050ebcbfa98907196012b51b8129d8cea7e59ad3dc3fc056e56ccf7f3f",
+    "qir_bc_sha256": "sha256:cc5eb1ac1aaa96ec4640310c8e480476c27402ccf0b00d39c68af1cb3d7842ae",
+    "qir_canonical_hash": "sha256:b23a80bfc5d7832547dcd03b56a335ca79bdeb28c54b1d21b9bf2d294aad579a",
+    "program_eps_suffix_entry": 9.040000000000002e-05,
+    "eps_wc": 0.00023040000000000002,
+    "eps_slack": 0.0097696,
+    "T_prog_cyc": 63,
+    "sim_verdict": "PASS",
+    "sim_total_cycles": 71,
+    "sim_eps_remaining_final": 0.009904600000000048,
+    "sim_accumulated_hazards": 9.539999999995352e-05,
+    "epochs_committed": 1,
+    "guard_violations": [],
+    "final_component_states": [
+      {
+        "component_id": 0,
+        "state": "RUNNING",
+        "eps_remaining": 0.009904600000000048,
+        "active_template_id": 1,
+        "p_cyc": 1e-07,
+        "eps_suffix": 0.0
+      },
+      {
+        "component_id": 1,
+        "state": "RUNNING",
+        "eps_remaining": 0.009904600000000048,
+        "active_template_id": 1,
+        "p_cyc": 1e-07,
+        "eps_suffix": 0.0
+      }
+    ]
+  }
+}

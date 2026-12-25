@@ -1,0 +1,562 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qt-ltc.invalid/schemas/hardware_map.schema.json",
+  "title": "qt-ltc Hardware Map Schema (hardware_map_v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "provenance",
+    "target_distance",
+    "seam_d",
+    "lqubit_family",
+    "lqubit_orient",
+    "factory_kind",
+    "active_patches",
+    "resid_tmpl_id",
+    "num_components",
+    "envelope",
+    "op_costs",
+    "epoch_defaults",
+    "catalog",
+    "budget",
+    "policy",
+    "stall_model"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "hardware_map_v1"
+    },
+    "provenance": {
+      "type": "string",
+      "enum": [
+        "synthetic",
+        "willow_calibrated"
+      ]
+    },
+    "target_distance": {
+      "$ref": "#/$defs/distanceInt"
+    },
+    "seam_d": {
+      "$ref": "#/$defs/distanceInt"
+    },
+    "lqubit_family": {
+      "type": "string",
+      "enum": [
+        "rotated_surface",
+        "q412"
+      ]
+    },
+    "lqubit_orient": {
+      "type": "string",
+      "enum": [
+        "xz",
+        "zx",
+        "iso"
+      ]
+    },
+    "factory_kind": {
+      "type": "string",
+      "enum": [
+        "magic_t",
+        "magic_ccz"
+      ]
+    },
+    "active_patches": {
+      "$ref": "#/$defs/posInt"
+    },
+    "resid_tmpl_id": {
+      "$ref": "#/$defs/nonnegInt"
+    },
+    "num_components": {
+      "$ref": "#/$defs/posInt"
+    },
+    "envelope": {
+      "$ref": "#/$defs/defectEnvelope"
+    },
+    "op_costs": {
+      "$ref": "#/$defs/opCosts"
+    },
+    "epoch_defaults": {
+      "$ref": "#/$defs/epochDefaults"
+    },
+    "catalog": {
+      "oneOf": [
+        {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/catalogEntry"
+          }
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/catalogEntry"
+          }
+        }
+      ]
+    },
+    "budget": {
+      "$ref": "#/$defs/budgetConfig"
+    },
+    "policy": {
+      "$ref": "#/$defs/policyConfig"
+    },
+    "stall_model": {
+      "$ref": "#/$defs/stallConfig"
+    }
+  },
+  "$defs": {
+    "nonnegInt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "posInt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "distanceInt": {
+      "type": "integer",
+      "minimum": 3,
+      "maximum": 9007199254740991
+    },
+    "nonnegFloat": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "posFloat": {
+      "type": "number",
+      "exclusiveMinimum": 0.0
+    },
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "defectEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "k_max",
+        "k_resid",
+        "c_max",
+        "classes",
+        "reroute_mode",
+        "template_scope"
+      ],
+      "properties": {
+        "k_max": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "k_resid": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "c_max": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "classes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": [
+              "ancilla",
+              "coupler",
+              "data"
+            ]
+          }
+        },
+        "reroute_mode": {
+          "type": "string",
+          "enum": [
+            "relocate_clean",
+            "deform_in_place"
+          ]
+        },
+        "template_scope": {
+          "const": "bulk_edge_corner"
+        }
+      }
+    },
+    "opCostEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "latency_cyc",
+        "error_cost"
+      ],
+      "properties": {
+        "latency_cyc": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "error_cost": {
+          "$ref": "#/$defs/nonnegFloat"
+        }
+      }
+    },
+    "opCosts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code_convert",
+        "patch_rotate",
+        "remote_seam_merge",
+        "t_inject",
+        "cond_clifford"
+      ],
+      "properties": {
+        "code_convert": {
+          "$ref": "#/$defs/opCostEntry"
+        },
+        "patch_rotate": {
+          "$ref": "#/$defs/opCostEntry"
+        },
+        "remote_seam_merge": {
+          "$ref": "#/$defs/opCostEntry"
+        },
+        "t_inject": {
+          "$ref": "#/$defs/opCostEntry"
+        },
+        "cond_clifford": {
+          "$ref": "#/$defs/opCostEntry"
+        }
+      }
+    },
+    "epochDefaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "open_window_delta",
+        "open_window_w",
+        "open_window_d_eps_drop",
+        "open_window_depth_cyc"
+      ],
+      "properties": {
+        "open_window_delta": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/nonnegInt"
+          }
+        },
+        "open_window_w": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "open_window_d_eps_drop": {
+          "$ref": "#/$defs/nonnegFloat"
+        },
+        "open_window_depth_cyc": {
+          "$ref": "#/$defs/nonnegInt"
+        }
+      }
+    },
+    "catalogEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "template_lut_sym",
+        "template_lut"
+      ],
+      "properties": {
+        "profile": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile_hash",
+            "machine",
+            "d",
+            "ctrl_fw",
+            "dec_fw",
+            "p_phys",
+            "tau_se_ns",
+            "t_io_ns",
+            "t_dec0_ns",
+            "D_hw_max_cyc",
+            "lambda_fault_per_cyc",
+            "n_detect_cyc",
+            "t_solve_wc_ns",
+            "barrier_set",
+            "t_dec_table"
+          ],
+          "properties": {
+            "profile_hash": {
+              "$ref": "#/$defs/sha256Hex"
+            },
+            "machine": {
+              "type": "string",
+              "minLength": 1
+            },
+            "d": {
+              "$ref": "#/$defs/posInt"
+            },
+            "ctrl_fw": {
+              "type": "string",
+              "minLength": 1
+            },
+            "dec_fw": {
+              "type": "string",
+              "minLength": 1
+            },
+            "p_phys": {
+              "$ref": "#/$defs/posFloat"
+            },
+            "tau_se_ns": {
+              "$ref": "#/$defs/posInt"
+            },
+            "t_io_ns": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "t_dec0_ns": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "D_hw_max_cyc": {
+              "$ref": "#/$defs/posInt"
+            },
+            "lambda_fault_per_cyc": {
+              "$ref": "#/$defs/nonnegFloat"
+            },
+            "n_detect_cyc": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "t_solve_wc_ns": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "barrier_set": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "t_dec_table": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "$ref": "#/$defs/nonnegInt"
+                }
+              }
+            }
+          }
+        },
+        "template_lut_sym": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.$]*$"
+        },
+        "template_lut": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "kind",
+              "d_eff",
+              "w_cut",
+              "p_cyc",
+              "d_eps_drop",
+              "t_dec_ns"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/nonnegInt"
+              },
+              "kind": {
+                "type": "string",
+                "minLength": 1
+              },
+              "d_eff": {
+                "$ref": "#/$defs/posInt"
+              },
+              "w_cut": {
+                "$ref": "#/$defs/nonnegInt"
+              },
+              "p_cyc": {
+                "$ref": "#/$defs/posFloat"
+              },
+              "d_eps_drop": {
+                "$ref": "#/$defs/nonnegFloat"
+              },
+              "t_dec_ns": {
+                "$ref": "#/$defs/nonnegInt"
+              }
+            }
+          }
+        }
+      }
+    },
+    "budgetConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eps_max",
+        "alpha_cut",
+        "beta_fault",
+        "sweep_objective",
+        "sweep_candidates"
+      ],
+      "properties": {
+        "eps_max": {
+          "$ref": "#/$defs/posFloat"
+        },
+        "alpha_cut": {
+          "$ref": "#/$defs/posFloat"
+        },
+        "beta_fault": {
+          "$ref": "#/$defs/posFloat"
+        },
+        "sweep_objective": {
+          "type": "string",
+          "enum": [
+            "min_eps_wc",
+            "min_t_prog",
+            "min_t_prog_x_eps_wc"
+          ]
+        },
+        "sweep_candidates": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "$ref": "#/$defs/posInt"
+            }
+          }
+        }
+      }
+    },
+    "policyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "select",
+        "batch_commit",
+        "distill_trigger",
+        "watermark_pairs",
+        "f0_nominal",
+        "f_cross",
+        "f_discard",
+        "tau_coh_us",
+        "decay_model",
+        "link_rate_hz"
+      ],
+      "properties": {
+        "hash": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "select": {
+          "type": "string",
+          "enum": [
+            "oldest_direct",
+            "freshest_direct"
+          ]
+        },
+        "batch_commit": {
+          "type": "string",
+          "enum": [
+            "full_seam_batch",
+            "refill_seam_batch"
+          ]
+        },
+        "distill_trigger": {
+          "type": "string",
+          "enum": [
+            "async_below_watermark"
+          ]
+        },
+        "watermark_pairs": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "f0_nominal": {
+          "$ref": "#/$defs/posFloat"
+        },
+        "f_cross": {
+          "$ref": "#/$defs/posFloat"
+        },
+        "f_discard": {
+          "$ref": "#/$defs/posFloat"
+        },
+        "tau_coh_us": {
+          "$ref": "#/$defs/posFloat"
+        },
+        "decay_model": {
+          "type": "string",
+          "const": "depolarizing_0.25"
+        },
+        "link_rate_hz": {
+          "$ref": "#/$defs/posFloat"
+        }
+      }
+    },
+    "stallConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "W_max_cyc",
+        "gamma_timeout",
+        "gamma_stall",
+        "plugin_id",
+        "contention_group"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "prefill",
+            "timeout",
+            "correlated_queue_plugin"
+          ]
+        },
+        "W_max_cyc": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gamma_timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/nonnegFloat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gamma_stall": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/nonnegFloat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plugin_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "contention_group": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}
