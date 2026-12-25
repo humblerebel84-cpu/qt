@@ -266,15 +266,13 @@ def validate_hardware_map_schema(
                         location=f"hardware_map.{field_name}",
                     )
                 )
-        if (
-            isinstance(target_d, (int, float))
-            and not isinstance(target_d, bool)
-            and math.isfinite(target_d)
-            and isinstance(seam_d, (int, float))
-            and not isinstance(seam_d, bool)
-            and math.isfinite(seam_d)
-            and seam_d != target_d
-        ):
+        target_is_finite_real = not isinstance(target_d, bool) and (
+            isinstance(target_d, int) or (isinstance(target_d, float) and math.isfinite(target_d))
+        )
+        seam_is_finite_real = not isinstance(seam_d, bool) and (
+            isinstance(seam_d, int) or (isinstance(seam_d, float) and math.isfinite(seam_d))
+        )
+        if target_is_finite_real and seam_is_finite_real and seam_d != target_d:
             diags.append(
                 Diagnostic(
                     code=ErrorCode.SCHEMA_VALIDATION_FAILED,

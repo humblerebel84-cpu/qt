@@ -1821,3 +1821,61 @@ def test_residual_risk2_direct_qasm_program_version_includes_and_reg_decl_consis
     pbc, pbc_dict = lower_qasm2_to_pbc(valid_prog, circuit_name="direct_risk2_ok", num_components=1)
     assert validate_pbc_circuit_schema(cast(dict[str, object], pbc_dict)) == ()
     assert pbc.circuit_name == "direct_risk2_ok"
+
+
+@pytest.mark.parametrize(
+    ("target_d", "seam_d"),
+    [
+        (10**400, 7),
+        (7, 10**400),
+        (10**400, 10**400),
+        (-(10**400), 7),
+        (10**400, 7.0),
+    ],
+)
+def test_huge_int_distances_do_not_overflow_schema_validator(
+    target_d: int | float,
+    seam_d: int | float,
+) -> None:
+    bad_hw = cast(dict[str, Any], copy.deepcopy(_load_json(HW_MAP_PATH)))
+    bad_hw["target_distance"] = target_d
+    bad_hw["seam_d"] = seam_d
+    diags = validate_hardware_map_schema(bad_hw)
+    assert diags
+    assert all(d.code == ErrorCode.SCHEMA_VALIDATION_FAILED for d in diags)
+
+
+@pytest.mark.parametrize("field_name", ["target_distance", "seam_d"])
+def test_huge_401_digit_int_distances_fail_closed_in_loader_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    field_name: str,
+) -> None:
+    bad_hw = cast(dict[str, Any], copy.deepcopy(_load_json(HW_MAP_PATH)))
+    bad_hw[field_name] = 10**400  # 401-digit integer, valid JSON under Python's 4300-digit limit
+    hw_path = tmp_path / f"huge_{field_name}.json"
+    hw_path.write_text(json.dumps(bad_hw), encoding="utf-8", newline="\n")
+
+    with pytest.raises(FrontendError) as exc_info:
+        load_hardware_map_file(hw_path)
+    assert exc_info.value.code == "FRONTEND_SCHEMA_ERROR"
+
+    out_dir = tmp_path / f"out_{field_name}"
+    _ = capsys.readouterr()
+    rc = qt_ltc_main(
+        [
+            "compile",
+            "--qasm",
+            str(BENCH_DIR / "qft_3q.qasm"),
+            "--hw-map",
+            str(hw_path),
+            "--out-dir",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert rc == 2
+    assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == (
+        "FRONTEND_SCHEMA_ERROR"
+    )
+    assert not out_dir.exists()
