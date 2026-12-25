@@ -602,6 +602,180 @@ def _pbc_to_json_dict(circuit: PbcCircuit) -> dict[str, JsonValue]:
     return out
 
 
+def _is_plain_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_ascii_ident(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and _is_ascii_ident_start(name[0])
+        and all(_is_ascii_ident_char(ch) for ch in name)
+    )
+
+
+def _validate_qasm_program(program: QasmProgram) -> None:
+    """Validate direct QasmProgram inputs before allocation or lowering."""
+    if not program.qregs:
+        raise FrontendError(
+            "FRONTEND_VALIDATION_ERROR",
+            "OpenQASM 2 program must declare at least one 'qreg'",
+        )
+
+    seen_regs: set[str] = set()
+    for reg_kind, regs in (("qreg", program.qregs), ("creg", program.cregs)):
+        for reg_name, size in regs.items():
+            if not _is_valid_ascii_ident(reg_name):
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"{reg_kind} name must match ASCII identifier [A-Za-z_][A-Za-z0-9_]*, got {reg_name!r}",
+                )
+            if reg_name in seen_regs:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"Duplicate register declaration {reg_name!r}",
+                )
+            seen_regs.add(reg_name)
+            if not _is_plain_int(size) or size < 1 or size > MAX_QASM_REGISTER_SIZE:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"{reg_kind} {reg_name!r} size must be in [1, {MAX_QASM_REGISTER_SIZE}], got {size!r}",
+                )
+
+    for stmt in program.statements:
+        if isinstance(stmt, QasmRegDecl):
+            if stmt.kind not in ("qreg", "creg"):
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"Unsupported register declaration kind {stmt.kind!r}",
+                    location=_loc(stmt.line, stmt.col),
+                )
+            if not _is_valid_ascii_ident(stmt.name):
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"{stmt.kind} name must match ASCII identifier [A-Za-z_][A-Za-z0-9_]*, got {stmt.name!r}",
+                    location=_loc(stmt.line, stmt.col),
+                )
+            if not _is_plain_int(stmt.size) or stmt.size < 1 or stmt.size > MAX_QASM_REGISTER_SIZE:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"{stmt.kind} {stmt.name!r} size must be in [1, {MAX_QASM_REGISTER_SIZE}], got {stmt.size!r}",
+                    location=_loc(stmt.line, stmt.col),
+                )
+        elif isinstance(stmt, QasmGateStmt):
+            loc = _loc(stmt.line, stmt.col)
+            if stmt.gate == "cx":
+                if len(stmt.qubits) != 2:
+                    raise FrontendError(
+                        "FRONTEND_VALIDATION_ERROR",
+                        f"Gate 'cx' expects exactly 2 operands, got {len(stmt.qubits)}",
+                        location=loc,
+                    )
+                for reg, idx in stmt.qubits:
+                    if reg not in program.qregs:
+                        raise FrontendError(
+                            "FRONTEND_VALIDATION_ERROR",
+                            f"Undeclared quantum register {reg!r}",
+                            location=loc,
+                        )
+                    if not _is_plain_int(idx) or idx < 0 or idx >= program.qregs[reg]:
+                        raise FrontendError(
+                            "FRONTEND_VALIDATION_ERROR",
+                            f"Qubit index {reg}[{idx}] out of range [0, {program.qregs[reg]})",
+                            location=loc,
+                        )
+                if stmt.qubits[0] == stmt.qubits[1]:
+                    q0, i0 = stmt.qubits[0]
+                    raise FrontendError(
+                        "FRONTEND_VALIDATION_ERROR",
+                        f"Self-targeted cx on {q0}[{i0}] is invalid",
+                        location=loc,
+                    )
+            elif stmt.gate in _SUPPORTED_SINGLE_QUBIT_GATES:
+                if len(stmt.qubits) != 1:
+                    raise FrontendError(
+                        "FRONTEND_VALIDATION_ERROR",
+                        f"Single-qubit gate {stmt.gate!r} expects exactly 1 operand, got {len(stmt.qubits)}",
+                        location=loc,
+                    )
+                reg, idx = stmt.qubits[0]
+                if reg not in program.qregs:
+                    raise FrontendError(
+                        "FRONTEND_VALIDATION_ERROR",
+                        f"Undeclared quantum register {reg!r}",
+                        location=loc,
+                    )
+                if not _is_plain_int(idx) or idx < 0 or idx >= program.qregs[reg]:
+                    raise FrontendError(
+                        "FRONTEND_VALIDATION_ERROR",
+                        f"Qubit index {reg}[{idx}] out of range [0, {program.qregs[reg]})",
+                        location=loc,
+                    )
+            else:
+                raise FrontendError(
+                    "FRONTEND_UNSUPPORTED_QASM",
+                    f"Gate {stmt.gate!r} is unsupported in the constrained OpenQASM 2 Clifford+T subset",
+                    location=loc,
+                )
+        elif isinstance(stmt, QasmIfStmt):
+            loc = _loc(stmt.line, stmt.col)
+            if stmt.gate not in _SINGLE_QUBIT_CLIFFORD_MAP:
+                raise FrontendError(
+                    "FRONTEND_UNSUPPORTED_QASM",
+                    (
+                        f"Gate {stmt.gate!r} inside 'if' must be a single-qubit Clifford gate "
+                        f"in {sorted(_SINGLE_QUBIT_CLIFFORD_MAP)}"
+                    ),
+                    location=loc,
+                )
+            if stmt.creg not in program.cregs:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"Undeclared classical register {stmt.creg!r} in 'if'",
+                    location=loc,
+                )
+            if program.cregs[stmt.creg] != 1:
+                raise FrontendError(
+                    "FRONTEND_UNSUPPORTED_QASM",
+                    (
+                        f"Classical register {stmt.creg!r} has width {program.cregs[stmt.creg]}; "
+                        "'ltc.cond_clifford' accepts only a single positive i1 operand"
+                    ),
+                    location=loc,
+                )
+            if not _is_plain_int(stmt.value) or stmt.value != 1:
+                raise FrontendError(
+                    "FRONTEND_UNSUPPORTED_QASM",
+                    (
+                        f"Unsupported 'if ({stmt.creg} == {stmt.value})' predicate; "
+                        "'ltc.cond_clifford' requires positive equality '== 1'"
+                    ),
+                    location=loc,
+                )
+            if stmt.qreg not in program.qregs:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"Undeclared quantum register {stmt.qreg!r}",
+                    location=loc,
+                )
+            if (
+                not _is_plain_int(stmt.qidx)
+                or stmt.qidx < 0
+                or stmt.qidx >= program.qregs[stmt.qreg]
+            ):
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"Qubit index {stmt.qreg}[{stmt.qidx}] out of range [0, {program.qregs[stmt.qreg]})",
+                    location=loc,
+                )
+        else:
+            raise FrontendError(
+                "FRONTEND_UNSUPPORTED_QASM",
+                f"Unsupported QASM statement type {type(stmt).__name__!r}",
+            )
+
+
 def lower_qasm2_to_pbc(
     program: QasmProgram,
     *,
@@ -610,25 +784,23 @@ def lower_qasm2_to_pbc(
     default_max_sink_cyc: int = 9,
 ) -> tuple[PbcCircuit, dict[str, JsonValue]]:
     """Deterministically lower a parsed QasmProgram into a typed PbcCircuit and JSON dict."""
-    if (
-        not circuit_name
-        or not _is_ascii_ident_start(circuit_name[0])
-        or not all(_is_ascii_ident_char(ch) for ch in circuit_name)
-    ):
+    if not _is_valid_ascii_ident(circuit_name):
         raise FrontendError(
             "FRONTEND_VALIDATION_ERROR",
             f"circuit_name must match identifier [A-Za-z_][A-Za-z0-9_]*, got {circuit_name!r}",
         )
-    if num_components < 1:
+    if not _is_plain_int(num_components) or num_components < 1:
         raise FrontendError(
             "FRONTEND_VALIDATION_ERROR",
-            f"num_components must be >= 1, got {num_components}",
+            f"num_components must be >= 1, got {num_components!r}",
         )
-    if default_max_sink_cyc < 0:
+    if not _is_plain_int(default_max_sink_cyc) or default_max_sink_cyc < 0:
         raise FrontendError(
             "FRONTEND_VALIDATION_ERROR",
-            f"default_max_sink_cyc must be >= 0, got {default_max_sink_cyc}",
+            f"default_max_sink_cyc must be >= 0, got {default_max_sink_cyc!r}",
         )
+
+    _validate_qasm_program(program)
 
     q_offsets: dict[str, int] = {}
     q_total = 0

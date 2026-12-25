@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import cast
 
 from qt_ltc.core.jcs_hash import JsonValue, sha256_bytes
@@ -19,6 +20,7 @@ from qt_ltc.core.model import (
     MlirRegion,
     SeamBatchType,
 )
+from qt_ltc.frontend.loaders import parse_pbc_circuit_mapping
 from qt_ltc.frontend.qasm2 import _pbc_to_json_dict, lower_qasm2_to_pbc, parse_qasm2
 from qt_ltc.frontend.types import (
     CompileArtifacts,
@@ -31,10 +33,7 @@ from qt_ltc.frontend.types import (
     PbcRemoteSeamMergeOp,
     PbcTInjectOp,
 )
-from qt_ltc.verifier.engine import (
-    validate_pbc_circuit_schema,
-    validate_stress_trace_schema,
-)
+from qt_ltc.verifier.engine import validate_stress_trace_schema
 
 
 def _canonical_json_text(obj: object) -> str:
@@ -64,14 +63,7 @@ def _common_op_attrs(
 def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtifacts:
     """Lower a validated PbcCircuit + HardwareMap into canonical raw LTC MLIR & stress trace."""
     pbc_dict = _pbc_to_json_dict(circuit)
-    pbc_diags = validate_pbc_circuit_schema(cast(dict[str, object], pbc_dict))
-    if pbc_diags:
-        details = "; ".join(f"{diag.location}: {diag.message}" for diag in pbc_diags)
-        raise FrontendError(
-            "FRONTEND_SCHEMA_ERROR",
-            f"Emitted pbc_circuit_v1 failed schema validation: {details}",
-            location=pbc_diags[0].location,
-        )
+    circuit = parse_pbc_circuit_mapping(cast(Mapping[str, object], pbc_dict))
     if hw_map.seam_d != hw_map.target_distance:
         raise FrontendError(
             "FRONTEND_VALIDATION_ERROR",

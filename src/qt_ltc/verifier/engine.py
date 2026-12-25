@@ -240,13 +240,36 @@ def validate_hardware_map_schema(
     schema_path: Path | None = None,
 ) -> tuple[Diagnostic, ...]:
     """Validate a hardware-map dictionary against hardware_map.schema.json."""
-    return _validate_finite_schema(
-        payload,
-        schema_name="hardware_map.schema.json",
-        explicit_path=schema_path,
-        root_loc="hardware_map",
-        nonfinite_message="Non-finite float value is forbidden in hardware map",
+    diags = list(
+        _validate_finite_schema(
+            payload,
+            schema_name="hardware_map.schema.json",
+            explicit_path=schema_path,
+            root_loc="hardware_map",
+            nonfinite_message="Non-finite float value is forbidden in hardware map",
+        )
     )
+    if isinstance(payload, Mapping):
+        target_d = payload.get("target_distance")
+        seam_d = payload.get("seam_d")
+        if (
+            isinstance(target_d, int)
+            and not isinstance(target_d, bool)
+            and isinstance(seam_d, int)
+            and not isinstance(seam_d, bool)
+            and seam_d != target_d
+        ):
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+                    invariant="SCHEMA",
+                    message=(
+                        f"hardware_map.seam_d ({seam_d}) must equal target_distance ({target_d})"
+                    ),
+                    location="hardware_map.seam_d",
+                )
+            )
+    return tuple(diags)
 
 
 def validate_qir_projection_schema(

@@ -19,6 +19,7 @@ from qt_ltc.cli.stress_trace import load_stress_trace_file
 from qt_ltc.core.errors import ErrorCode
 from qt_ltc.core.jcs_hash import JsonValue, sha256_bytes
 from qt_ltc.frontend import (
+    EpochBarrier,
     FrontendError,
     PbcCircuit,
     PbcCodeConvertOp,
@@ -26,6 +27,7 @@ from qt_ltc.frontend import (
     PbcPatchRotateOp,
     PbcRemoteSeamMergeOp,
     PbcTInjectOp,
+    QasmGateStmt,
     QasmIfStmt,
     QasmProgram,
     compile_pbc_to_ltc,
@@ -240,6 +242,7 @@ def test_pbc_and_hw_map_loader_negative_mutations(tmp_path: Path) -> None:
     # Cross-field checks on hardware_map_v1
     bad_dist = copy.deepcopy(base_hw)
     bad_dist["target_distance"] = 9
+    bad_dist["seam_d"] = 9
     with pytest.raises(FrontendError) as exc_dist:
         _write_and_load_hw(bad_dist)
     assert exc_dist.value.code == "FRONTEND_VALIDATION_ERROR"
@@ -1263,7 +1266,7 @@ def test_finding8_seam_d_matches_target_distance_and_manifest_reports_effective_
     bad_hw_path.write_text(json.dumps(bad_hw_dict), encoding="utf-8", newline="\n")
     with pytest.raises(FrontendError) as exc_hw:
         load_hardware_map_file(bad_hw_path)
-    assert exc_hw.value.code == "FRONTEND_VALIDATION_ERROR"
+    assert exc_hw.value.code == "FRONTEND_SCHEMA_ERROR"
 
     hw = load_hardware_map_file(HW_MAP_PATH)
     with pytest.raises(FrontendError) as exc_low:
@@ -1430,3 +1433,247 @@ def test_finding9_cli_error_codes_and_compile_write_error_message(
     assert diag["code"] == ErrorCode.CLI_IO_ERROR.value
     assert "Failed to write compile output" in diag["message"]
     assert not out_fail.exists()
+
+
+def test_gap_a_direct_lower_qasm2_to_pbc_validation() -> None:
+    cases: list[tuple[QasmProgram, str]] = [
+        # Undeclared qreg
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 1},
+                cregs={},
+                statements=(QasmGateStmt(gate="h", qubits=(("missing", 0),), line=1, col=1),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # Out-of-range qubit index
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 2},
+                cregs={},
+                statements=(QasmGateStmt(gate="h", qubits=(("q", 2),), line=1, col=1),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # Self-targeted cx
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 2},
+                cregs={},
+                statements=(QasmGateStmt(gate="cx", qubits=(("q", 0), ("q", 0)), line=1, col=1),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # Unsupported gate in QasmIfStmt
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 1},
+                cregs={"c": 1},
+                statements=(
+                    QasmIfStmt(creg="c", value=1, gate="t", qreg="q", qidx=0, line=1, col=1),
+                ),
+            ),
+            "FRONTEND_UNSUPPORTED_QASM",
+        ),
+        # qreg size > MAX_QASM_REGISTER_SIZE (boundary + huge)
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 4097},
+                cregs={},
+                statements=(QasmGateStmt(gate="h", qubits=(("q", 0),), line=1, col=1),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 10_000_000},
+                cregs={},
+                statements=(QasmGateStmt(gate="h", qubits=(("q", 0),), line=1, col=1),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # Duplicate register name across qregs and cregs
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"r": 1},
+                cregs={"r": 1},
+                statements=(QasmGateStmt(gate="h", qubits=(("r", 0),), line=1, col=1),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # Bool register size rejected
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": True},
+                cregs={},
+                statements=(QasmGateStmt(gate="h", qubits=(("q", 0),), line=1, col=1),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+    ]
+    for prog, expected_code in cases:
+        with pytest.raises(FrontendError) as exc_info:
+            lower_qasm2_to_pbc(prog, circuit_name="direct_api_neg", num_components=1)
+        assert exc_info.value.code == expected_code
+
+
+def test_gap_a_direct_compile_pbc_to_ltc_validation() -> None:
+    hw = load_hardware_map_file(HW_MAP_PATH)
+    cases: list[tuple[PbcCircuit, str]] = [
+        # len(qubit_components) != num_qubits
+        (
+            PbcCircuit(
+                schema_version="pbc_circuit_v1",
+                circuit_name="comp_len_bad",
+                num_qubits=2,
+                num_cbits=0,
+                qubit_components=(0,),
+                ops=(PbcPatchRotateOp(op="patch_rotate", qubit=0, branch_class="pauli_deferred"),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # Out-of-range op.qubit
+        (
+            PbcCircuit(
+                schema_version="pbc_circuit_v1",
+                circuit_name="oob_qubit",
+                num_qubits=1,
+                num_cbits=0,
+                qubit_components=(0,),
+                ops=(PbcPatchRotateOp(op="patch_rotate", qubit=1, branch_class="pauli_deferred"),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # Out-of-range EpochBarrier.op_index
+        (
+            PbcCircuit(
+                schema_version="pbc_circuit_v1",
+                circuit_name="oob_barrier",
+                num_qubits=1,
+                num_cbits=0,
+                qubit_components=(0,),
+                ops=(PbcPatchRotateOp(op="patch_rotate", qubit=0, branch_class="pauli_deferred"),),
+                epoch_barriers=(EpochBarrier(op_index=5, component_id=0, epoch_id=1),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # Undeclared EpochBarrier.component_id
+        (
+            PbcCircuit(
+                schema_version="pbc_circuit_v1",
+                circuit_name="bad_barrier_comp",
+                num_qubits=1,
+                num_cbits=0,
+                qubit_components=(0,),
+                ops=(PbcPatchRotateOp(op="patch_rotate", qubit=0, branch_class="pauli_deferred"),),
+                epoch_barriers=(EpochBarrier(op_index=0, component_id=9, epoch_id=1),),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # cond_source="cbit" with cbit >= num_cbits
+        (
+            PbcCircuit(
+                schema_version="pbc_circuit_v1",
+                circuit_name="oob_cbit",
+                num_qubits=1,
+                num_cbits=1,
+                qubit_components=(0,),
+                ops=(
+                    PbcCondCliffordOp(
+                        op="cond_clifford",
+                        qubit=0,
+                        gate="Z",
+                        cond_source="cbit",
+                        cbit=1,
+                        branch_class="hard_barrier",
+                    ),
+                ),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # cond_source="last_t_inject" with stray cbit
+        (
+            PbcCircuit(
+                schema_version="pbc_circuit_v1",
+                circuit_name="stray_cbit_direct",
+                num_qubits=1,
+                num_cbits=1,
+                qubit_components=(0,),
+                ops=(
+                    PbcTInjectOp(op="t_inject", qubit=0, branch_class="hard_barrier"),
+                    PbcCondCliffordOp(
+                        op="cond_clifford",
+                        qubit=0,
+                        gate="S",
+                        cond_source="last_t_inject",
+                        cbit=0,
+                        branch_class="hard_barrier",
+                    ),
+                ),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # remote_seam_merge with control_qubit == target_qubit
+        (
+            PbcCircuit(
+                schema_version="pbc_circuit_v1",
+                circuit_name="self_seam",
+                num_qubits=2,
+                num_cbits=0,
+                qubit_components=(0, 1),
+                ops=(
+                    PbcRemoteSeamMergeOp(
+                        op="remote_seam_merge",
+                        control_qubit=0,
+                        target_qubit=0,
+                        branch_class="hard_barrier",
+                    ),
+                ),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # clifford_sinkable missing max_sink_cyc
+        (
+            PbcCircuit(
+                schema_version="pbc_circuit_v1",
+                circuit_name="missing_sink",
+                num_qubits=1,
+                num_cbits=0,
+                qubit_components=(0,),
+                ops=(
+                    PbcPatchRotateOp(op="patch_rotate", qubit=0, branch_class="clifford_sinkable"),
+                ),
+            ),
+            "FRONTEND_SCHEMA_ERROR",
+        ),
+    ]
+    for circuit, expected_code in cases:
+        with pytest.raises(FrontendError) as exc_info:
+            compile_pbc_to_ltc(circuit, hw)
+        assert exc_info.value.code == expected_code
+
+
+def test_gap_b_validate_hardware_map_schema_rejects_seam_d_mismatch() -> None:
+    bad_hw = cast(dict[str, Any], copy.deepcopy(_load_json(HW_MAP_PATH)))
+    bad_hw["seam_d"] = 5
+    diags = validate_hardware_map_schema(bad_hw)
+    assert len(diags) == 1
+    assert diags[0].code == ErrorCode.SCHEMA_VALIDATION_FAILED
+    assert diags[0].location == "hardware_map.seam_d"
+    assert "must equal target_distance" in diags[0].message
