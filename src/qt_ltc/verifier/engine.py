@@ -240,23 +240,39 @@ def validate_hardware_map_schema(
     schema_path: Path | None = None,
 ) -> tuple[Diagnostic, ...]:
     """Validate a hardware-map dictionary against hardware_map.schema.json."""
-    diags = list(
-        _validate_finite_schema(
-            payload,
-            schema_name="hardware_map.schema.json",
-            explicit_path=schema_path,
-            root_loc="hardware_map",
-            nonfinite_message="Non-finite float value is forbidden in hardware map",
-        )
+    base_diags = _validate_finite_schema(
+        payload,
+        schema_name="hardware_map.schema.json",
+        explicit_path=schema_path,
+        root_loc="hardware_map",
+        nonfinite_message="Non-finite float value is forbidden in hardware map",
     )
+    if any(d.message == "Non-finite float value is forbidden in hardware map" for d in base_diags):
+        return base_diags
+
+    diags = list(base_diags)
     if isinstance(payload, Mapping):
         target_d = payload.get("target_distance")
         seam_d = payload.get("seam_d")
+        for field_name, raw_val in (("target_distance", target_d), ("seam_d", seam_d)):
+            if isinstance(raw_val, float):
+                diags.append(
+                    Diagnostic(
+                        code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+                        invariant="SCHEMA",
+                        message=(
+                            f"hardware_map.{field_name} must be an integer, not float {raw_val!r}"
+                        ),
+                        location=f"hardware_map.{field_name}",
+                    )
+                )
         if (
-            isinstance(target_d, int)
+            isinstance(target_d, (int, float))
             and not isinstance(target_d, bool)
-            and isinstance(seam_d, int)
+            and math.isfinite(target_d)
+            and isinstance(seam_d, (int, float))
             and not isinstance(seam_d, bool)
+            and math.isfinite(seam_d)
             and seam_d != target_d
         ):
             diags.append(

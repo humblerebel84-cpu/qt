@@ -30,6 +30,7 @@ from qt_ltc.frontend import (
     QasmGateStmt,
     QasmIfStmt,
     QasmProgram,
+    QasmRegDecl,
     compile_pbc_to_ltc,
     load_hardware_map_file,
     load_pbc_circuit_file,
@@ -1677,3 +1678,146 @@ def test_gap_b_validate_hardware_map_schema_rejects_seam_d_mismatch() -> None:
     assert diags[0].code == ErrorCode.SCHEMA_VALIDATION_FAILED
     assert diags[0].location == "hardware_map.seam_d"
     assert "must equal target_distance" in diags[0].message
+
+
+@pytest.mark.parametrize(
+    ("target_d", "seam_d", "expect_locs", "expect_mismatch"),
+    [
+        (7.0, 5, {"hardware_map.target_distance", "hardware_map.seam_d"}, True),
+        (7, 7.0, {"hardware_map.seam_d"}, False),
+        (7, 5.0, {"hardware_map.seam_d"}, True),
+        (7.0, 7, {"hardware_map.target_distance"}, False),
+        (7.0, 7.0, {"hardware_map.target_distance", "hardware_map.seam_d"}, False),
+    ],
+)
+def test_residual_risk1_validate_hardware_map_schema_rejects_integral_floats(
+    target_d: int | float,
+    seam_d: int | float,
+    expect_locs: set[str],
+    expect_mismatch: bool,
+) -> None:
+    bad_hw = cast(dict[str, Any], copy.deepcopy(_load_json(HW_MAP_PATH)))
+    bad_hw["target_distance"] = target_d
+    bad_hw["seam_d"] = seam_d
+    diags = validate_hardware_map_schema(bad_hw)
+    assert diags
+    assert all(d.code == ErrorCode.SCHEMA_VALIDATION_FAILED for d in diags)
+    assert {d.location for d in diags} == expect_locs
+    assert any("must be an integer, not float" in d.message for d in diags)
+    has_mismatch = any("must equal target_distance" in d.message for d in diags)
+    assert has_mismatch is expect_mismatch
+
+
+def test_residual_risk2_direct_qasm_program_version_includes_and_reg_decl_consistency() -> None:
+    cases: list[tuple[QasmProgram, str]] = [
+        # Unsupported version
+        (
+            QasmProgram(
+                version="3.0",
+                includes=(),
+                qregs={"q": 1},
+                cregs={},
+                statements=(QasmGateStmt(gate="h", qubits=(("q", 0),), line=1, col=1),),
+            ),
+            "FRONTEND_UNSUPPORTED_QASM",
+        ),
+        # Unsupported include
+        (
+            QasmProgram(
+                version="2.0",
+                includes=("custom.inc",),
+                qregs={"q": 1},
+                cregs={},
+                statements=(QasmGateStmt(gate="h", qubits=(("q", 0),), line=1, col=1),),
+            ),
+            "FRONTEND_UNSUPPORTED_QASM",
+        ),
+        # Valid include alongside unsupported include
+        (
+            QasmProgram(
+                version="2.0",
+                includes=("qelib1.inc", "extra.inc"),
+                qregs={"q": 1},
+                cregs={},
+                statements=(QasmGateStmt(gate="h", qubits=(("q", 0),), line=1, col=1),),
+            ),
+            "FRONTEND_UNSUPPORTED_QASM",
+        ),
+        # QasmRegDecl size mismatch with program.qregs
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 1},
+                cregs={},
+                statements=(
+                    QasmRegDecl(kind="qreg", name="q", size=2, line=1, col=1),
+                    QasmGateStmt(gate="h", qubits=(("q", 0),), line=2, col=1),
+                ),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # QasmRegDecl absent from program.qregs
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 1},
+                cregs={},
+                statements=(
+                    QasmRegDecl(kind="qreg", name="ghost", size=1, line=1, col=1),
+                    QasmGateStmt(gate="h", qubits=(("q", 0),), line=2, col=1),
+                ),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # QasmRegDecl kind mismatch (creg decl for qreg name)
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 1},
+                cregs={},
+                statements=(
+                    QasmRegDecl(kind="creg", name="q", size=1, line=1, col=1),
+                    QasmGateStmt(gate="h", qubits=(("q", 0),), line=2, col=1),
+                ),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+        # Duplicate QasmRegDecl statement
+        (
+            QasmProgram(
+                version="2.0",
+                includes=(),
+                qregs={"q": 1},
+                cregs={},
+                statements=(
+                    QasmRegDecl(kind="qreg", name="q", size=1, line=1, col=1),
+                    QasmRegDecl(kind="qreg", name="q", size=1, line=2, col=1),
+                    QasmGateStmt(gate="h", qubits=(("q", 0),), line=3, col=1),
+                ),
+            ),
+            "FRONTEND_VALIDATION_ERROR",
+        ),
+    ]
+    for prog, expected_code in cases:
+        with pytest.raises(FrontendError) as exc_info:
+            lower_qasm2_to_pbc(prog, circuit_name="direct_risk2_neg", num_components=1)
+        assert exc_info.value.code == expected_code
+
+    # Consistent QasmRegDecl + version="2.0" + includes=("qelib1.inc",) succeeds.
+    valid_prog = QasmProgram(
+        version="2.0",
+        includes=("qelib1.inc",),
+        qregs={"q": 1},
+        cregs={"c": 1},
+        statements=(
+            QasmRegDecl(kind="qreg", name="q", size=1, line=1, col=1),
+            QasmRegDecl(kind="creg", name="c", size=1, line=2, col=1),
+            QasmGateStmt(gate="h", qubits=(("q", 0),), line=3, col=1),
+        ),
+    )
+    pbc, pbc_dict = lower_qasm2_to_pbc(valid_prog, circuit_name="direct_risk2_ok", num_components=1)
+    assert validate_pbc_circuit_schema(cast(dict[str, object], pbc_dict)) == ()
+    assert pbc.circuit_name == "direct_risk2_ok"

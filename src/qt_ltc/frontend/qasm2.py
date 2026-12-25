@@ -617,6 +617,23 @@ def _is_valid_ascii_ident(name: object) -> bool:
 
 def _validate_qasm_program(program: QasmProgram) -> None:
     """Validate direct QasmProgram inputs before allocation or lowering."""
+    if not isinstance(program.version, str) or program.version != "2.0":
+        raise FrontendError(
+            "FRONTEND_UNSUPPORTED_QASM",
+            f"Only 'OPENQASM 2.0;' is supported, got {program.version!r}",
+        )
+    includes_raw: object = program.includes
+    if isinstance(includes_raw, (str, bytes)) or not isinstance(includes_raw, tuple):
+        raise FrontendError(
+            "FRONTEND_VALIDATION_ERROR",
+            f"program.includes must be a tuple of include names, got {type(includes_raw).__name__}",
+        )
+    for inc in includes_raw:
+        if not isinstance(inc, str) or inc != "qelib1.inc":
+            raise FrontendError(
+                "FRONTEND_UNSUPPORTED_QASM",
+                f"Unsupported include {inc!r}; only 'qelib1.inc' is permitted",
+            )
     if not program.qregs:
         raise FrontendError(
             "FRONTEND_VALIDATION_ERROR",
@@ -643,25 +660,51 @@ def _validate_qasm_program(program: QasmProgram) -> None:
                     f"{reg_kind} {reg_name!r} size must be in [1, {MAX_QASM_REGISTER_SIZE}], got {size!r}",
                 )
 
+    seen_reg_decls: set[str] = set()
     for stmt in program.statements:
         if isinstance(stmt, QasmRegDecl):
+            loc = _loc(stmt.line, stmt.col)
             if stmt.kind not in ("qreg", "creg"):
                 raise FrontendError(
                     "FRONTEND_VALIDATION_ERROR",
                     f"Unsupported register declaration kind {stmt.kind!r}",
-                    location=_loc(stmt.line, stmt.col),
+                    location=loc,
                 )
             if not _is_valid_ascii_ident(stmt.name):
                 raise FrontendError(
                     "FRONTEND_VALIDATION_ERROR",
                     f"{stmt.kind} name must match ASCII identifier [A-Za-z_][A-Za-z0-9_]*, got {stmt.name!r}",
-                    location=_loc(stmt.line, stmt.col),
+                    location=loc,
                 )
             if not _is_plain_int(stmt.size) or stmt.size < 1 or stmt.size > MAX_QASM_REGISTER_SIZE:
                 raise FrontendError(
                     "FRONTEND_VALIDATION_ERROR",
                     f"{stmt.kind} {stmt.name!r} size must be in [1, {MAX_QASM_REGISTER_SIZE}], got {stmt.size!r}",
-                    location=_loc(stmt.line, stmt.col),
+                    location=loc,
+                )
+            if stmt.name in seen_reg_decls:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"Duplicate register declaration {stmt.name!r}",
+                    location=loc,
+                )
+            seen_reg_decls.add(stmt.name)
+            target_map = program.qregs if stmt.kind == "qreg" else program.cregs
+            other_map = program.cregs if stmt.kind == "qreg" else program.qregs
+            if stmt.name in other_map:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    f"Conflicting register declaration {stmt.kind} {stmt.name!r}",
+                    location=loc,
+                )
+            if stmt.name not in target_map or target_map[stmt.name] != stmt.size:
+                raise FrontendError(
+                    "FRONTEND_VALIDATION_ERROR",
+                    (
+                        f"Register declaration {stmt.kind} {stmt.name}[{stmt.size}] "
+                        f"does not match program.{stmt.kind}s"
+                    ),
+                    location=loc,
                 )
         elif isinstance(stmt, QasmGateStmt):
             loc = _loc(stmt.line, stmt.col)
