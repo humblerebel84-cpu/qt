@@ -303,7 +303,7 @@ def test_m5d_undefined_cfg_targets_fail_closed(
 
 
 def test_m5d_windows_stdout_utf8_and_lf_and_version_alignment(m5d_tmp: Path) -> None:
-    """Finding 2 & 4: piped CLI stdout is strictly UTF-8 + Unix LF, and pyproject aligns to 0.1.0."""
+    """Finding 2 & 4: piped CLI stdout is strictly UTF-8 + Unix LF, and pyproject aligns to 0.2.0."""
     # Subprocess with raw bytes capture (no text=True, no PYTHONIOENCODING override!) to test OS defaults
     env = dict(os.environ)
     env.pop("PYTHONIOENCODING", None)
@@ -391,9 +391,12 @@ def test_m5d_windows_stdout_utf8_and_lf_and_version_alignment(m5d_tmp: Path) -> 
     assert b"\r\n" not in proc_verify_ok.stdout
     assert proc_verify_ok.stderr == b""
 
-    # 4. Finding 4: pyproject.toml version aligns with v0.1.0 release docs
+    # 4. Finding 4: pyproject.toml version aligns with v0.2.0 release docs
     pyproject_obj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject_obj["project"]["version"] == "0.1.0"
+    version = pyproject_obj["project"]["version"]
+    assert version == "0.2.0"
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"`v{version}`" in readme_text
 
 
 def test_m5d_closed_pipe_exits_cleanly() -> None:

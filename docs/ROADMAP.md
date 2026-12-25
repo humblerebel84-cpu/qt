@@ -1,6 +1,8 @@
-# Roadmap (`qt-ltc` v1.0)
+# Roadmap (`qt-ltc` v0.2.0 / v1.0)
 
 Work strictly in milestone order. A milestone is **DONE** only when every listed exit criterion passes via automated tests on Windows.
+
+**Current baseline:** `v0.2.0` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-020`; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`).
 
 ---
 
@@ -105,7 +107,8 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - **M5b — Hypothesis FSM & runtime property suite (`tests/unit/test_m5b_*`, complete and verified):**
   - Randomized stateful FSM safety/liveness checks, full-runtime `simulate()` safety/liveness properties, `sim_audit_log.schema.json` corpus validation, and cross-`PYTHONHASHSEED` determinism checks.
 - **M5c — Zenodo replay adapter & `qt-ltc sim` CLI (`src/qt_ltc/sim/zenodo_replay.py`, complete and verified):**
-  - Pure-stdlib offline `.b8` LSB-first bit-packed decoder and JSON/JSONL per-round syndrome weight trace loader alongside overflow-safe parameterized `HeavyTailLatencyModel` $S(t \mid \delta, w)$, full syndrome-horizon cycle advancement (`max(planned_end_cycle, len(round_weights))`), and `qt-ltc sim` CLI subcommand + `wheel-smoke` CI coverage.
+  - Offline `.b8` LSB-first bit-packed decoder and JSON/JSONL per-round syndrome weight trace loader alongside overflow-safe parameterized `HeavyTailLatencyModel` $S(t \mid \delta, w)$, full syndrome-horizon cycle advancement (`max(planned_end_cycle, len(round_weights))`), and `qt-ltc sim` CLI subcommand + `wheel-smoke` CI coverage. (The 8 files in `src/qt_ltc/sim/` have **no direct third-party imports**; transitive dependency on `jsonschema`/`referencing` enters via `qt_ltc.verifier.engine`.)
+  - Checked-in `tests/fixtures/sim/willow_schema_sample.*` is **synthetic** (`synthetic_zenodo_schema_sample`). Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repo (`C:\scratch\willow\`); Track 1 latency sweeps will consume them via a checksum-verified external-data script rather than checking dataset artifacts into git.
 - **M5d — Standalone `qir-canonical` & `v0.1.0` release wrap-up (complete and verified):**
   - Standalone `qir-canonical` CLI (`src/qt_ltc/cli/qir_canonical.py`) supporting `.ll`/`.bc` inputs, `--strip-witness-hash` (the strict `schemas/qir_projection.schema.json`-conforming path enforcing `admitted[11] == ""` matching V10b `verified_qir_hash`) and default stamped mode (`qir_ltc_projection_jcs_v1_stamped`, valid only with `allow_stamped_witness_hash=True` — raw JSON keeps `projection_version = "qir_ltc_projection_jcs_v1"` with a nonblank `module_metadata.admitted[11]`, which fails strict `schemas/qir_projection.schema.json:65`), `--hash-only`, atomic non-same-file `--out`, and UTF-8 LF stdout/stderr output.
   - CI `wheel-smoke` parity assertions (`qir-canonical <admitted.ll|admitted.bc> --strip-witness-hash --hash-only == verified_qir_hash`) and engineering field survey (`docs/FIELD_SURVEY_2026.md`).
@@ -118,18 +121,28 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 
 ---
 
-## Deferred to v1.1 / v2.0 (With `qSink`)
+## Completed in `v0.2.0` (`ADR-016`–`ADR-020`)
 
-- Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation (coupled with `qSink` multi-block code sinking).
-- Discrete-event horizon and idle-component accounting (`v0.1.1` Track 1 audit item 3.2 — **resolved on `feat/v020-adr017-scheduler` per `ADR-017`**):
+- Physics hazard-estimator calibration (**`ADR-016`**):
+  - [x] Mod-2 per-cycle hazard conversion and per-trigger `d_eps_drop` semantics in `src/qt_ltc/physics/lut_synth.py` (Stim `SI1000` applies specifically to `qt-ltc synth-lut`; heavy-tail latency modeling and `.b8`/JSONL replay remain Milestone 5c in `src/qt_ltc/sim/zenodo_replay.py`).
+- Discrete-event horizon and idle-component accounting (`v0.1.1` Track 1 audit item 3.2 — **resolved per `ADR-017`**):
   - [x] Dynamic drain horizon continues advancing auto `VerdictOntimeEvent`s past `planned_end_cycle` while queued/paused ops drain to `eps_suffix == 0.0`, failing closed (`truncated = True`, `verdict = "FAIL"`, `HORIZON_CAP_EXCEEDED`) if the deterministic cycle cap is exhausted.
   - [x] Live-component idle-window debits begin at each component's first `_execute_op_start`, continue across inter-op and `FENCED` gaps while live, and end permanently at retirement (`unstarted == 0`, no queued ops, active op `completed == True`) or `ABORTED`.
-- Cross-component error-budget reconciliation (**`ADR-018`**, Option A resolved on `feat/v020-adr018-budget`):
+- Cross-component error-budget reconciliation (**`ADR-018`**, Option A resolved):
   - [x] Reconcile `_SimRuntime` with the static module-global `ltc` v1.0 contract via a single shared `eps_remaining` pool, monotonic program-wide `shared_eps_suffix` frontier, single physical-cycle `active_patches` debit with replay deduplication, and immediate module-fatal Tier-4 abort.
   - [ ] Deferred to `ltc` v2.0: Option B per-component partitioned `eps_max[c]` / `active_patches[c]` for multi-tenant spatially disjoint QPU scheduling, plus optional static inter-op idle-gap reservation.
-- Phase B stress-trace transport & multi-component fixtures (**`ADR-019`**, Step 2 resolved on `feat/v020-step2-fixtures`):
+- Phase B stress-trace transport & multi-component fixtures (**`ADR-019`**, Step 2 resolved):
   - [x] `schemas/sim_stress_trace.schema.json` (`ltc_stress_trace_v1`), `validate_stress_trace_schema()`, `qt-ltc sim --stress-events`, and multi-component five-op `prefill` fixture suite (`tests/fixtures/step2_multicomp/`).
-  - [x] Resolved in Step 3 (`ADR-020` on `feat/v020-step3-frontend`): `src/qt_ltc/frontend/` (`pbc_circuit_v1`, constrained OpenQASM 2 Clifford+T parser, `hardware_map_v1`, `qt-ltc compile`, and unrolled QFT / ripple-carry adder / Trotterized Ising + 5-op PBC benchmarks).
+- Phase B Step 3 frontend & synthetic benchmarks (**`ADR-020`**, resolved):
+  - [x] Pure-stdlib non-regex `src/qt_ltc/frontend/` (`pbc_circuit_v1`, `hardware_map_v1`, constrained OpenQASM 2 Clifford+T parser without `measure`/`barrier`/multi-bit `if`, direct-API semantic validation, and `qt-ltc compile`) plus unrolled synthetic benchmarks (`qft_3q`, `adder_4q`, `ising_3q`, `pbc_five_op` with hand-authored costs).
+
+## Known Limits & Deferred to `v1.1` / `v2.0` (With `qSink`)
+
+- Sequential single-stream runtime schedule under a module-global budget; parallel/partitioned per-component budgets deferred to `ltc` v2.0.
+- Constrained OpenQASM 2 subset (no `measure`, `barrier`, parametric gates, or multi-bit/inverted `if`).
+- Direct Python callers passing `>4,300`-digit integers to `validate_hardware_map_schema()` may hit Python's `str()` digit-conversion limit in `src/qt_ltc/verifier/engine.py:278-283`; JSON and CLI paths reject them earlier as `FRONTEND_SCHEMA_ERROR`.
+- External Willow validation data (`10.5281/zenodo.13273331`) stays outside git (`C:\scratch\willow\`); Track 1 latency sweeps will consume it via a checksum-verified external-data script.
+- Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation (coupled with `qSink` multi-block code sinking).
 
 ---
 

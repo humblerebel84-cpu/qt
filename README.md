@@ -4,19 +4,28 @@ A machine-checkable Logical Timing Contract (`ltc` v1.0) verifier, canonicalizer
 
 ## Status
 
-**Milestones M0–M5 — complete and verified (`v0.1.0`).** Lint, formatting, strict typing, unit/conformance/property tests, determinism/V10 checks, and packaged wheel smoke checks are enforced in CI on Linux and Windows.
+**`v0.2.0` baseline (Milestones M0–M5 + `ADR-016`–`ADR-020`).** Lint, formatting, strict typing, unit/conformance/property tests, determinism/V10 checks, and packaged wheel smoke checks are enforced in CI on Linux and Windows.
 
-Implemented in `v0.1.0`:
-- `ltc v1.0` MLIR verification (`V1`–`V10c` invariants) and default-deny `qir_ltc_projection_jcs_v1` QIR projection
+Implemented in `v0.2.0`:
+- `ltc v1.0` MLIR verification (`V1`–`V10c` invariants) and default-deny `qir_ltc_projection_jcs_v1` QIR projection across **8** Draft 2020-12 JSON schemas (`profile_fingerprint`, `template_lut`, `witness_bundle`, `qir_projection`, `sim_audit_log`, `sim_stress_trace`, `pbc_circuit`, and `hardware_map`)
 - Deterministic MLIR canonicalization and dual-hash cryptographic witnessing (`verified_ir_hash`, `verified_qir_hash`, `witness_hash`)
 - LLVM QIR lowering and bitcode round-trip via `llvmlite`, plus the standalone `qir-canonical` CLI for `.ll`/`.bc` canonical JCS projection and `verified_qir_hash` auditing
-- Stim SI1000 defect-envelope template LUT synthesis (`qt-ltc synth-lut`)
+- Stim `SI1000` defect-envelope template LUT synthesis (`qt-ltc synth-lut`) with `ADR-016` mod-2 per-cycle hazard conversion and per-trigger `d_eps_drop` semantics
 - Three-pass admission pipeline (`ltc-envelope-synth`, `ltc-qsink-schedule`, `ltc-hazard-verify`), non-monotonic `(d, pool)` sweep over `min_eps_wc` / `min_t_prog` / `min_t_prog_x_eps_wc`, and fail-closed stall-model evaluation (`prefill`, `timeout`, certified `correlated_queue_plugin`)
 - End-to-end `qt-ltc admit` CLI that assembles and stamps `.mlir`, `.ll`/`.bc`, and schema-validated `.witness.json` bundles and self-verifies them under `qt-ltc verify`
-- Milestone 5a–5c discrete-event runtime supervisor simulator (`src/qt_ltc/sim/`: 4-tier escalation, physical-cycle epoch write fence, monotonic `D_buf` shrink, async `direct -> distill -> discard` pool, Hypothesis property & cross-`PYTHONHASHSEED` determinism suites, pure-stdlib `.b8`/JSONL Zenodo replay adapter `zenodo_replay.py`, heavy-tail latency model `HeavyTailLatencyModel`, and `qt-ltc sim` CLI subcommand)
+- Discrete-event runtime supervisor simulator (`src/qt_ltc/sim/`, 8 modules with **no direct third-party imports**; transitive dependency on `jsonschema`/`referencing` via `qt_ltc.verifier.engine`): 4-tier escalation, physical-cycle epoch write fence, monotonic `D_buf` shrink, async `direct -> distill -> discard` pool, Hypothesis property & cross-`PYTHONHASHSEED` determinism suites, Milestone 5c `.b8`/JSONL replay adapter (`src/qt_ltc/sim/zenodo_replay.py`) + `HeavyTailLatencyModel` (`qt-ltc sim`), `ADR-017` dynamic drain horizon and live-component idle-window semantics, and `ADR-018` module-global shared runtime budget, program-wide `shared_eps_suffix` frontier, single physical-cycle `active_patches` debit, and module-fatal Tier-4 abort
+- Phase B stress-trace transport and multi-component fixtures (`ADR-019`): `schemas/sim_stress_trace.schema.json` (`ltc_stress_trace_v1`), `qt-ltc sim --stress-events`, and multi-component 5-op `prefill` fixtures (`tests/fixtures/step2_multicomp/`)
+- Pure-stdlib non-regex compiler frontend and CLI (`ADR-020`, `src/qt_ltc/frontend/`): `pbc_circuit_v1` and `hardware_map_v1` schemas/validators, constrained OpenQASM 2 Clifford+T parser, direct-API semantic validation, and `qt-ltc compile` emitting unstamped raw LTC MLIR and paired `ltc_stress_trace_v1` traces for unrolled synthetic benchmarks (`qft_3q`, `adder_4q`, `ising_3q`, `pbc_five_op`)
 
-Deferred to `v0.2` / `v1.1+`:
-- Runtime `refill` seam semantics, `DEGRADED` watermark thresholds, cyclic CFG support, and `FTQC` MLIR dialect / qLDPC code-family extensions (see [FIELD_SURVEY_2026.md](docs/FIELD_SURVEY_2026.md) and [ROADMAP.md](docs/ROADMAP.md))
+Benchmark provenance and external datasets:
+- Checked-in `tests/fixtures/sim/willow_schema_sample.*` and Step 3 benchmarks (`qft_3q`, `adder_4q`, `ising_3q`, `pbc_five_op`) are **synthetic** (hand-authored costs on Step 3 benchmarks; `SI1000` circuit noise is tied specifically to `qt-ltc synth-lut`).
+- Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repository (`C:\scratch\willow\`). Track 1 latency sweeps will consume them via a checksum-verified external-data script rather than checking dataset artifacts into git.
+
+Known limits and deferred items (`v1.1+` / `v2.0`):
+- Runtime schedule executes as a sequential single-stream program under a module-global budget (`ADR-018`); parallel/partitioned per-component budgets (`eps_max[c]`, `active_patches[c]`) are deferred to a future `ltc` v2.0.
+- The OpenQASM 2 frontend targets a constrained acyclic Clifford+T subset (no `measure`, `barrier`, parametric gates, or multi-bit/inverted `if`).
+- Direct Python callers passing `>4,300`-digit integers to `validate_hardware_map_schema()` may hit Python's `str()` digit-conversion limit when formatting the diagnostic message (`src/qt_ltc/verifier/engine.py:278-283`); JSON and CLI paths reject `>4,300`-digit integers earlier as `FRONTEND_SCHEMA_ERROR`.
+- Runtime `refill` seam semantics, `DEGRADED` watermark thresholds, cyclic CFG support, and `FTQC` MLIR dialect / qLDPC code-family extensions (see [FIELD_SURVEY_2026.md](docs/FIELD_SURVEY_2026.md) and [ROADMAP.md](docs/ROADMAP.md)).
 
 ## Install (from source)
 
@@ -86,9 +95,21 @@ qt-ltc verify \
   --json
 ```
 
+### `qt-ltc compile`
+
+Compile a constrained OpenQASM 2 Clifford+T program or `pbc_circuit_v1` JSON plus a `hardware_map_v1` config into unstamped raw `ltc` MLIR, paired `ltc_stress_trace_v1` JSON, and admission inputs (using hand-authored synthetic costs in `hw_map_synthetic_d7.json`):
+
+```bash
+qt-ltc compile \
+  --qasm tests/fixtures/step3_benchmarks/qft_3q.qasm \
+  --hw-map tests/fixtures/step3_benchmarks/hw_map_synthetic_d7.json \
+  --out-dir out/compiled \
+  --json
+```
+
 ### `qt-ltc sim`
 
-Run the discrete-event runtime supervisor simulator in single-shot mode or replay multi-shot `.b8`/JSONL syndrome slices under a parameterized heavy-tail latency model:
+Run the discrete-event runtime supervisor simulator in single-shot mode (optionally with `--stress-events` for `ltc_stress_trace_v1` JSON traces) or replay multi-shot `.b8`/JSONL syndrome slices under a parameterized heavy-tail latency model (`willow_schema_sample.*` is synthetic; real Willow datasets remain external):
 
 ```bash
 qt-ltc sim \
