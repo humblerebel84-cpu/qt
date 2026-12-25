@@ -21,6 +21,8 @@ from qt_ltc.verifier.checks_static import (
 )
 from qt_ltc.verifier.checks_witness import check_witness_invariants
 from qt_ltc.verifier.engine import (
+    validate_hardware_map_schema,
+    validate_pbc_circuit_schema,
     validate_qir_projection_schema,
     validate_sim_audit_log_schema,
     validate_stress_trace_schema,
@@ -45,8 +47,10 @@ __all__ = [
     "compute_t_prog_cyc",
     "extract_merge_scalars",
     "validate_cfg_well_formedness",
+    "validate_hardware_map_schema",
     "validate_hazard_preconditions",
     "validate_op_allowlist",
+    "validate_pbc_circuit_schema",
     "validate_qir_projection_schema",
     "validate_resid_template",
     "validate_sim_audit_log_schema",

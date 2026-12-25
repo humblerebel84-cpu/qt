@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qt-ltc.invalid/schemas/pbc_circuit.schema.json",
+  "title": "qt-ltc Pauli-Based Computation Circuit Schema (pbc_circuit_v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "circuit_name",
+    "num_qubits",
+    "num_cbits",
+    "qubit_components",
+    "ops"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "pbc_circuit_v1"
+    },
+    "circuit_name": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
+    },
+    "num_qubits": {
+      "$ref": "#/$defs/posInt"
+    },
+    "num_cbits": {
+      "$ref": "#/$defs/nonnegInt"
+    },
+    "qubit_components": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/nonnegInt"
+      }
+    },
+    "ops": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/pbcOp"
+      }
+    },
+    "epoch_barriers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/epochBarrier"
+      }
+    },
+    "source_provenance": {
+      "type": "string",
+      "enum": [
+        "pbc_direct",
+        "qasm2_lowered"
+      ]
+    }
+  },
+  "$defs": {
+    "nonnegInt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "posInt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "distanceInt": {
+      "type": "integer",
+      "minimum": 3,
+      "maximum": 9007199254740991
+    },
+    "branchClass": {
+      "type": "string",
+      "enum": [
+        "pauli_deferred",
+        "clifford_sinkable",
+        "hard_barrier"
+      ]
+    },
+    "cliffordGate": {
+      "type": "string",
+      "enum": [
+        "I",
+        "X",
+        "Y",
+        "Z",
+        "H",
+        "S",
+        "Sdg",
+        "SX",
+        "SXdg"
+      ]
+    },
+    "epochBarrier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op_index",
+        "component_id",
+        "epoch_id"
+      ],
+      "properties": {
+        "op_index": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "component_id": {
+          "$ref": "#/$defs/nonnegInt"
+        },
+        "epoch_id": {
+          "$ref": "#/$defs/nonnegInt"
+        }
+      }
+    },
+    "pbcOp": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "qubit",
+            "src_d",
+            "dst_d",
+            "branch_class"
+          ],
+          "properties": {
+            "op": {
+              "const": "code_convert"
+            },
+            "qubit": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "src_d": {
+              "$ref": "#/$defs/distanceInt"
+            },
+            "dst_d": {
+              "$ref": "#/$defs/distanceInt"
+            },
+            "dst_orient": {
+              "type": "string",
+              "enum": [
+                "xz",
+                "zx",
+                "iso"
+              ]
+            },
+            "branch_class": {
+              "$ref": "#/$defs/branchClass"
+            },
+            "max_sink_cyc": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          },
+          "if": {
+            "properties": {
+              "branch_class": {
+                "const": "clifford_sinkable"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "max_sink_cyc"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "qubit",
+            "branch_class"
+          ],
+          "properties": {
+            "op": {
+              "const": "patch_rotate"
+            },
+            "qubit": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "branch_class": {
+              "$ref": "#/$defs/branchClass"
+            },
+            "max_sink_cyc": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          },
+          "if": {
+            "properties": {
+              "branch_class": {
+                "const": "clifford_sinkable"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "max_sink_cyc"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "control_qubit",
+            "target_qubit",
+            "branch_class"
+          ],
+          "properties": {
+            "op": {
+              "const": "remote_seam_merge"
+            },
+            "control_qubit": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "target_qubit": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "seam_d": {
+              "$ref": "#/$defs/distanceInt"
+            },
+            "branch_class": {
+              "$ref": "#/$defs/branchClass"
+            },
+            "max_sink_cyc": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          },
+          "if": {
+            "properties": {
+              "branch_class": {
+                "const": "clifford_sinkable"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "max_sink_cyc"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "qubit",
+            "branch_class"
+          ],
+          "properties": {
+            "op": {
+              "const": "t_inject"
+            },
+            "qubit": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "result_cbit": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "branch_class": {
+              "$ref": "#/$defs/branchClass"
+            },
+            "max_sink_cyc": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          },
+          "if": {
+            "properties": {
+              "branch_class": {
+                "const": "clifford_sinkable"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "max_sink_cyc"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "qubit",
+            "gate",
+            "branch_class"
+          ],
+          "properties": {
+            "op": {
+              "const": "cond_clifford"
+            },
+            "qubit": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "gate": {
+              "$ref": "#/$defs/cliffordGate"
+            },
+            "cond_source": {
+              "type": "string",
+              "enum": [
+                "last_t_inject",
+                "cbit"
+              ]
+            },
+            "cbit": {
+              "$ref": "#/$defs/nonnegInt"
+            },
+            "branch_class": {
+              "$ref": "#/$defs/branchClass"
+            },
+            "max_sink_cyc": {
+              "$ref": "#/$defs/nonnegInt"
+            }
+          },
+          "if": {
+            "properties": {
+              "branch_class": {
+                "const": "clifford_sinkable"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "max_sink_cyc"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,73 @@
+{
+  "schema_version": "pbc_circuit_v1",
+  "circuit_name": "pbc_five_op",
+  "num_qubits": 2,
+  "num_cbits": 1,
+  "qubit_components": [0, 1],
+  "source_provenance": "pbc_direct",
+  "ops": [
+    {
+      "op": "code_convert",
+      "qubit": 0,
+      "src_d": 7,
+      "dst_d": 9,
+      "dst_orient": "zx",
+      "branch_class": "pauli_deferred"
+    },
+    {
+      "op": "patch_rotate",
+      "qubit": 0,
+      "branch_class": "pauli_deferred"
+    },
+    {
+      "op": "code_convert",
+      "qubit": 0,
+      "src_d": 9,
+      "dst_d": 7,
+      "dst_orient": "xz",
+      "branch_class": "pauli_deferred"
+    },
+    {
+      "op": "patch_rotate",
+      "qubit": 1,
+      "branch_class": "clifford_sinkable",
+      "max_sink_cyc": 7
+    },
+    {
+      "op": "remote_seam_merge",
+      "control_qubit": 0,
+      "target_qubit": 1,
+      "seam_d": 7,
+      "branch_class": "hard_barrier"
+    },
+    {
+      "op": "t_inject",
+      "qubit": 1,
+      "result_cbit": 0,
+      "branch_class": "hard_barrier"
+    },
+    {
+      "op": "cond_clifford",
+      "qubit": 1,
+      "gate": "S",
+      "cond_source": "last_t_inject",
+      "branch_class": "hard_barrier"
+    },
+    {
+      "op": "cond_clifford",
+      "qubit": 0,
+      "gate": "Z",
+      "cond_source": "cbit",
+      "cbit": 0,
+      "branch_class": "clifford_sinkable",
+      "max_sink_cyc": 7
+    }
+  ],
+  "epoch_barriers": [
+    {
+      "op_index": 7,
+      "component_id": 0,
+      "epoch_id": 1
+    }
+  ]
+}

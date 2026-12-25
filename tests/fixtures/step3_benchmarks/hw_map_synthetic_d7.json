@@ -1,0 +1,116 @@
+{
+  "schema_version": "hardware_map_v1",
+  "provenance": "synthetic",
+  "target_distance": 7,
+  "seam_d": 7,
+  "lqubit_family": "rotated_surface",
+  "lqubit_orient": "xz",
+  "factory_kind": "magic_t",
+  "active_patches": 10,
+  "resid_tmpl_id": 1,
+  "num_components": 2,
+  "envelope": {
+    "k_max": 3,
+    "k_resid": 1,
+    "c_max": 2,
+    "classes": ["ancilla", "coupler", "data"],
+    "reroute_mode": "relocate_clean",
+    "template_scope": "bulk_edge_corner"
+  },
+  "op_costs": {
+    "code_convert": {"latency_cyc": 7, "error_cost": 1.0e-6},
+    "patch_rotate": {"latency_cyc": 7, "error_cost": 2.0e-7},
+    "remote_seam_merge": {"latency_cyc": 7, "error_cost": 2.0e-5},
+    "t_inject": {"latency_cyc": 14, "error_cost": 5.0e-6},
+    "cond_clifford": {"latency_cyc": 7, "error_cost": 0.0}
+  },
+  "epoch_defaults": {
+    "open_window_delta": [1],
+    "open_window_w": 3,
+    "open_window_d_eps_drop": 5.0e-6,
+    "open_window_depth_cyc": 1
+  },
+  "catalog": {
+    "7": {
+      "profile": {
+        "profile_hash": "sha256:633e8deb321a795a0a76a63e138baff2bb199f1c67d58bd8fb4fdd6b3bf52b0c",
+        "machine": "sc_grid_2d",
+        "d": 7,
+        "ctrl_fw": "qblox-2.4.1",
+        "dec_fw": "deltaflow2-3.1.0",
+        "p_phys": 0.001,
+        "tau_se_ns": 1000,
+        "t_io_ns": 1220,
+        "t_dec0_ns": 4100,
+        "D_hw_max_cyc": 32,
+        "lambda_fault_per_cyc": 3.3e-10,
+        "n_detect_cyc": 4,
+        "t_solve_wc_ns": 3500,
+        "barrier_set": ["live_cond_meas", "non_clifford", "reset"],
+        "t_dec_table": [
+          [3, 6, 1672],
+          [5, 10, 2602],
+          [7, 14, 4652],
+          [9, 18, 6566]
+        ]
+      },
+      "template_lut_sym": "lut_sc_grid_2d_d7_syn",
+      "template_lut": [
+        {
+          "id": 0,
+          "kind": "clean",
+          "d_eff": 7,
+          "w_cut": 14,
+          "p_cyc": 1.0e-8,
+          "d_eps_drop": 1.0e-6,
+          "t_dec_ns": 4652
+        },
+        {
+          "id": 1,
+          "kind": "bulk_1_data",
+          "d_eff": 6,
+          "w_cut": 16,
+          "p_cyc": 1.0e-7,
+          "d_eps_drop": 5.0e-6,
+          "t_dec_ns": 5120
+        },
+        {
+          "id": 2,
+          "kind": "edge_1_data",
+          "d_eff": 5,
+          "w_cut": 18,
+          "p_cyc": 5.0e-7,
+          "d_eps_drop": 2.0e-5,
+          "t_dec_ns": 5640
+        }
+      ]
+    }
+  },
+  "budget": {
+    "eps_max": 0.01,
+    "alpha_cut": 1.0e-5,
+    "beta_fault": 1.0e-4,
+    "sweep_objective": "min_eps_wc",
+    "sweep_candidates": [[7, 1600]]
+  },
+  "policy": {
+    "select": "oldest_direct",
+    "batch_commit": "full_seam_batch",
+    "distill_trigger": "async_below_watermark",
+    "watermark_pairs": 200,
+    "f0_nominal": 0.94,
+    "f_cross": 0.962,
+    "f_discard": 0.85,
+    "tau_coh_us": 25000.0,
+    "decay_model": "depolarizing_0.25",
+    "link_rate_hz": 250.0
+  },
+  "stall_model": {
+    "mode": "prefill",
+    "W_max_cyc": null,
+    "gamma_timeout": null,
+    "gamma_stall": null,
+    "plugin_id": "builtin.prefill_v1",
+    "contention_group": "link_0"
+  }
+}

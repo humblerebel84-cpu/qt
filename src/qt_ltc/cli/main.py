@@ -180,6 +180,36 @@ def _emit_io_error(exc: LtcError, *, as_json: bool) -> int:
     return 2
 
 
+def _emit_frontend_error(
+    code: str,
+    message: str,
+    *,
+    location: str | None,
+    as_json: bool,
+) -> int:
+    if as_json:
+        payload = {
+            "verdict": "FAIL",
+            "computed_ir_hash": None,
+            "computed_qir_hash": None,
+            "computed_witness_hash": None,
+            "diagnostics": [
+                {
+                    "code": code,
+                    "invariant": code,
+                    "message": message,
+                    "location": location,
+                    "expected": None,
+                    "actual": None,
+                }
+            ],
+        }
+        _write_stdout(json.dumps(payload, indent=2) + "\n")
+    else:
+        _write_stderr(f"error: {message}\n")
+    return 2
+
+
 def _build_parser() -> _SafeArgumentParser:
     parser = _SafeArgumentParser(
         prog="qt-ltc",
@@ -424,6 +454,44 @@ def _build_parser() -> _SafeArgumentParser:
         action="store_true",
         dest="as_json",
         help="Emit structured JSON output to stdout",
+    )
+
+    compile_cmd = sub.add_parser(
+        "compile",
+        help="Lower pbc_circuit_v1 JSON or constrained OpenQASM 2 with hardware_map_v1 to raw LTC MLIR.",
+    )
+    compile_src = compile_cmd.add_mutually_exclusive_group(required=True)
+    compile_src.add_argument(
+        "--pbc",
+        type=Path,
+        default=None,
+        help="Path to pbc_circuit_v1 JSON file",
+    )
+    compile_src.add_argument(
+        "--qasm",
+        type=Path,
+        default=None,
+        help="Path to constrained OpenQASM 2 Clifford+T source file",
+    )
+    compile_cmd.add_argument(
+        "--hw-map",
+        required=True,
+        type=Path,
+        dest="hw_map",
+        help="Path to hardware_map_v1 JSON configuration",
+    )
+    compile_cmd.add_argument(
+        "--out-dir",
+        required=True,
+        type=Path,
+        dest="out_dir",
+        help="Output directory for lowered MLIR, PBC, stress trace, and admission configs",
+    )
+    compile_cmd.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON compile output to stdout",
     )
     return parser
 
@@ -1218,14 +1286,14 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
         raise
 
 
-def _write_output_file(path: Path, payload: bytes) -> None:
+def _write_output_file(path: Path, payload: bytes, *, context: str = "admission") -> None:
     try:
         _atomic_write_bytes(path, payload)
     except OSError as exc:
         raise LtcError.create(
             ErrorCode.CLI_IO_ERROR,
             "CLI_IO",
-            f"Failed to write admission output {path}: {exc}",
+            f"Failed to write {context} output {path}: {exc}",
             location=str(path),
         ) from exc
 
@@ -1757,6 +1825,149 @@ def _run_sim(args: argparse.Namespace) -> int:
         return _emit_io_error(err, as_json=as_json)
 
 
+def _run_compile(args: argparse.Namespace) -> int:
+    from qt_ltc.frontend import (
+        FrontendError,
+        compile_pbc_to_ltc,
+        compile_qasm2_to_ltc,
+        load_hardware_map_file,
+        load_pbc_circuit_file,
+    )
+
+    pbc_path: Path | None = args.pbc
+    qasm_path: Path | None = args.qasm
+    hw_map_path: Path = args.hw_map
+    out_dir: Path = args.out_dir
+    as_json: bool = args.as_json
+
+    try:
+        for label, path in (
+            ("--pbc", pbc_path),
+            ("--qasm", qasm_path),
+            ("--hw-map", hw_map_path),
+        ):
+            if path is not None and not path.is_file():
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    f"{label} file not found: {path}",
+                    location=str(path),
+                )
+
+        hw_map = load_hardware_map_file(hw_map_path)
+        if pbc_path is not None:
+            pbc_circuit = load_pbc_circuit_file(pbc_path)
+            artifacts = compile_pbc_to_ltc(pbc_circuit, hw_map)
+            stem = pbc_circuit.circuit_name
+        else:
+            assert qasm_path is not None
+            qasm_text = _read_text_safe(qasm_path, "--qasm")
+            stem = qasm_path.stem
+            artifacts = compile_qasm2_to_ltc(qasm_text, hw_map, circuit_name=stem)
+    except LtcError as exc:
+        return _emit_io_error(exc, as_json=as_json)
+    except FrontendError as exc:
+        if isinstance(exc.__cause__, (OSError, UnicodeDecodeError, json.JSONDecodeError)):
+            err = LtcError.create(
+                ErrorCode.CLI_IO_ERROR,
+                "CLI_IO",
+                str(exc),
+                location=exc.location,
+            )
+            return _emit_io_error(err, as_json=as_json)
+        return _emit_frontend_error(
+            exc.code,
+            str(exc),
+            location=exc.location,
+            as_json=as_json,
+        )
+    except (
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
+        err = LtcError.create(
+            ErrorCode.CLI_IO_ERROR,
+            "CLI_IO",
+            f"Frontend compile error: {exc}",
+        )
+        return _emit_io_error(err, as_json=as_json)
+
+    raw_mlir_path = out_dir / f"{stem}_raw.mlir"
+    pbc_out_path = out_dir / f"{stem}.pbc.json"
+    stress_out_path = out_dir / f"{stem}_stress_trace.json"
+    catalog_out_path = out_dir / f"{stem}_catalog.json"
+    budget_out_path = out_dir / f"{stem}_budget.json"
+    policy_out_path = out_dir / f"{stem}_policy.json"
+    stall_out_path = out_dir / f"{stem}_stall.json"
+    manifest_out_path = out_dir / f"{stem}_manifest.json"
+
+    output_specs: tuple[tuple[Path, str], ...] = (
+        (raw_mlir_path, artifacts.raw_mlir_text),
+        (pbc_out_path, artifacts.pbc_json_text),
+        (stress_out_path, artifacts.stress_trace_json_text),
+        (catalog_out_path, artifacts.catalog_json_text),
+        (budget_out_path, artifacts.budget_json_text),
+        (policy_out_path, artifacts.policy_json_text),
+        (stall_out_path, artifacts.stall_json_text),
+        (manifest_out_path, artifacts.manifest_json_text),
+    )
+    out_dir_existed = out_dir.exists()
+    out_dir_anchor = out_dir if out_dir_existed else _nearest_existing_ancestor(out_dir)
+    prior_outputs: dict[Path, bytes | None] = {}
+    attempted_paths: list[Path] = []
+    try:
+        for path, _ in output_specs:
+            prior_outputs[path] = _snapshot_output(path)
+        for path, text in output_specs:
+            attempted_paths.append(path)
+            _write_output_file(path, text.encode("utf-8"), context="compile")
+    except (LtcError, OSError) as exc:
+        _restore_outputs(prior_outputs, attempted_paths)
+        if not out_dir_existed:
+            _safe_prune_empty_dirs(out_dir, out_dir_anchor)
+        if isinstance(exc, OSError):
+            err = LtcError.create(
+                ErrorCode.CLI_IO_ERROR,
+                "CLI_IO",
+                f"Failed to write compile outputs under {out_dir}: {exc}",
+                location=str(out_dir),
+            )
+            return _emit_io_error(err, as_json=as_json)
+        return _emit_io_error(exc, as_json=as_json)
+
+    summary_payload: dict[str, Any] = {
+        "status": "COMPILE_OK",
+        "circuit_name": stem,
+        "provenance": artifacts.manifest_dict["provenance"],
+        "source_provenance": artifacts.manifest_dict["source_provenance"],
+        "raw_mlir_sha256": artifacts.manifest_dict["raw_mlir_sha256"],
+        "pbc_json_sha256": artifacts.manifest_dict["pbc_json_sha256"],
+        "stress_trace_sha256": artifacts.manifest_dict["stress_trace_sha256"],
+        "files": {
+            "raw_mlir": str(raw_mlir_path),
+            "pbc": str(pbc_out_path),
+            "stress_trace": str(stress_out_path),
+            "catalog": str(catalog_out_path),
+            "budget": str(budget_out_path),
+            "policy": str(policy_out_path),
+            "stall": str(stall_out_path),
+            "manifest": str(manifest_out_path),
+        },
+    }
+    if as_json:
+        _write_stdout(json.dumps(summary_payload, indent=2, ensure_ascii=False) + "\n")
+    else:
+        _write_stdout(
+            f"COMPILE {stem} provenance={artifacts.manifest_dict['provenance']} "
+            f"required_pool={artifacts.manifest_dict['required_pool']}\n"
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_stdio_utf8_lf()
     parser = _build_parser()
@@ -1822,6 +2033,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "sim":
         return _run_sim(args)
+
+    if args.command == "compile":
+        return _run_compile(args)
 
     return 2
 
