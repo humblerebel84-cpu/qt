@@ -1,0 +1,20 @@
+{
+  "schema_version": "ltc_stress_trace_v1",
+  "events": [
+    {
+      "event_type": "EpochRequestEvent",
+      "cycle": 3,
+      "component_id": 0,
+      "epoch_id": 1,
+      "open_windows": []
+    },
+    {
+      "event_type": "EpochCommitEvent",
+      "cycle": 9,
+      "component_id": 0,
+      "epoch_id": 1,
+      "tier2_debit": 0.0,
+      "timed_out_windows": []
+    }
+  ]
+}

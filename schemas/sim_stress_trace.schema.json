@@ -53,10 +53,7 @@
       "additionalProperties": false,
       "required": [
         "window_id",
-        "issued_depth",
-        "delta",
-        "w",
-        "d_eps_drop"
+        "issued_depth"
       ],
       "properties": {
         "window_id": {
@@ -222,8 +219,7 @@
           "required": [
             "event_type",
             "cycle",
-            "component_id",
-            "open_windows"
+            "component_id"
           ],
           "properties": {
             "event_type": {
@@ -252,9 +248,7 @@
           "required": [
             "event_type",
             "cycle",
-            "component_id",
-            "tier2_debit",
-            "timed_out_windows"
+            "component_id"
           ],
           "properties": {
             "event_type": {
@@ -325,9 +319,7 @@
           "required": [
             "event_type",
             "cycle",
-            "component_id",
-            "reason",
-            "confined"
+            "component_id"
           ],
           "properties": {
             "event_type": {
@@ -340,8 +332,7 @@
               "$ref": "#/$defs/nonnegInt"
             },
             "reason": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             },
             "confined": {
               "type": "boolean"

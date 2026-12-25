@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.resources
 import json
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -161,12 +162,37 @@ def validate_sim_audit_log_schema(
     )
 
 
+def _find_nonfinite_float_path(value: object, location: str) -> str | None:
+    stack: list[tuple[object, str]] = [(value, location)]
+    while stack:
+        node, loc = stack.pop()
+        if isinstance(node, float) and not math.isfinite(node):
+            return loc
+        if isinstance(node, Mapping):
+            children = [(item, f"{loc}.{key}" if loc else str(key)) for key, item in node.items()]
+            stack.extend(reversed(children))
+        elif isinstance(node, (list, tuple)):
+            children = [(item, f"{loc}[{idx}]") for idx, item in enumerate(node)]
+            stack.extend(reversed(children))
+    return None
+
+
 def validate_stress_trace_schema(
     payload: Mapping[str, object],
     *,
     schema_path: Path | None = None,
 ) -> tuple[Diagnostic, ...]:
     """Validate a stress-trace dictionary against sim_stress_trace.schema.json."""
+    bad_loc = _find_nonfinite_float_path(payload, "sim_stress_trace")
+    if bad_loc is not None:
+        return (
+            Diagnostic(
+                code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+                invariant="SCHEMA",
+                message="Non-finite float value is forbidden in stress trace",
+                location=bad_loc,
+            ),
+        )
     diag = _validate_with_schema(
         payload,
         schema_name="sim_stress_trace.schema.json",

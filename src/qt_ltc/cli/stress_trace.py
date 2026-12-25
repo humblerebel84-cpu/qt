@@ -68,6 +68,12 @@ def _require_bool(value: object, field: str) -> bool:
     return value
 
 
+def _require_str(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string, got {value!r}")
+    return value
+
+
 def _require_nonempty_str(value: object, field: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{field} must be a non-empty string, got {value!r}")
@@ -92,9 +98,11 @@ def _parse_open_windows(value: object, field: str) -> tuple[OpenWindow, ...]:
             OpenWindow(
                 window_id=_require_int(entry.get("window_id"), f"{prefix}.window_id"),
                 issued_depth=_require_int(entry.get("issued_depth"), f"{prefix}.issued_depth"),
-                delta=_require_int_tuple(entry.get("delta"), f"{prefix}.delta"),
-                w=_require_int(entry.get("w"), f"{prefix}.w"),
-                d_eps_drop=_require_nonneg_float(entry.get("d_eps_drop"), f"{prefix}.d_eps_drop"),
+                delta=_require_int_tuple(entry.get("delta", []), f"{prefix}.delta"),
+                w=_require_int(entry.get("w", 0), f"{prefix}.w"),
+                d_eps_drop=_require_nonneg_float(
+                    entry.get("d_eps_drop", 0.0), f"{prefix}.d_eps_drop"
+                ),
             )
         )
     return tuple(windows)
@@ -165,7 +173,7 @@ def _parse_stress_event(entry: Mapping[str, object], index: int) -> SimEvent:
             component_id=_require_int(entry.get("component_id"), f"{prefix}.component_id"),
             epoch_id=_require_int(entry.get("epoch_id", 0), f"{prefix}.epoch_id"),
             open_windows=_parse_open_windows(
-                entry.get("open_windows"),
+                entry.get("open_windows", []),
                 f"{prefix}.open_windows",
             ),
         )
@@ -175,11 +183,11 @@ def _parse_stress_event(entry: Mapping[str, object], index: int) -> SimEvent:
             component_id=_require_int(entry.get("component_id"), f"{prefix}.component_id"),
             epoch_id=_require_int(entry.get("epoch_id", 0), f"{prefix}.epoch_id"),
             tier2_debit=_require_nonneg_float(
-                entry.get("tier2_debit"),
+                entry.get("tier2_debit", 0.0),
                 f"{prefix}.tier2_debit",
             ),
             timed_out_windows=_parse_open_windows(
-                entry.get("timed_out_windows"),
+                entry.get("timed_out_windows", []),
                 f"{prefix}.timed_out_windows",
             ),
         )
@@ -210,8 +218,8 @@ def _parse_stress_event(entry: Mapping[str, object], index: int) -> SimEvent:
         return WaitTimeoutEvent(
             cycle=cycle,
             component_id=_require_int(entry.get("component_id"), f"{prefix}.component_id"),
-            reason=_require_nonempty_str(entry.get("reason"), f"{prefix}.reason"),
-            confined=_require_bool(entry.get("confined"), f"{prefix}.confined"),
+            reason=_require_str(entry.get("reason", ""), f"{prefix}.reason"),
+            confined=_require_bool(entry.get("confined", False), f"{prefix}.confined"),
         )
     if event_type == "RerouteCompleteEvent":
         return RerouteCompleteEvent(
@@ -274,7 +282,10 @@ def parse_stress_trace_mapping(payload: Mapping[str, object]) -> tuple[SimEvent,
 def load_stress_trace_file(path: Path) -> tuple[SimEvent, ...]:
     """Read and parse an ltc_stress_trace_v1 JSON file, rejecting non-finite constants."""
     raw_text = path.read_text(encoding="utf-8")
-    loaded: object = json.loads(raw_text, parse_constant=_reject_nonfinite_json_constant)
+    try:
+        loaded: object = json.loads(raw_text, parse_constant=_reject_nonfinite_json_constant)
+    except RecursionError as exc:
+        raise ValueError("stress trace JSON exceeds maximum supported nesting depth") from exc
     if not isinstance(loaded, dict):
         raise ValueError("Stress trace top-level JSON value must be an object")
     return parse_stress_trace_mapping(loaded)

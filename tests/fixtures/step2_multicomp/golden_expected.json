@@ -20,18 +20,25 @@
       "eps_remaining_final": 0.0008704060000000024,
       "accumulated_hazards": 0.00012959399999999747,
       "epochs_committed": 0,
+      "incidents": [],
+      "guard_violations": [],
+      "key_effects": [],
       "final_component_states": [
         {
           "component_id": 0,
           "state": "RUNNING",
+          "eps_remaining": 0.0008704060000000024,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.0
         },
         {
           "component_id": 1,
           "state": "RUNNING",
+          "eps_remaining": 0.0008704060000000024,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.0
         }
       ]
     },
@@ -42,18 +49,56 @@
       "eps_remaining_final": 0.0008376700000000023,
       "accumulated_hazards": 0.0001623299999999976,
       "epochs_committed": 3,
+      "incidents": [
+        {
+          "cycle": 54,
+          "tier": 2,
+          "kind": "EPOCH_DRAIN_TIMEOUT",
+          "component_id": 0,
+          "detail": "1 open window(s) force-retired at fence deadline; debited 1e-05",
+          "debit": 1e-05
+        },
+        {
+          "cycle": 72,
+          "tier": 2,
+          "kind": "EPOCH_DRAIN_TIMEOUT",
+          "component_id": 1,
+          "detail": "1 open window(s) force-retired at fence deadline; debited 1.5e-05",
+          "debit": 1.5e-05
+        },
+        {
+          "cycle": 108,
+          "tier": 2,
+          "kind": "EPOCH_DRAIN_TIMEOUT",
+          "component_id": 1,
+          "detail": "1 open window(s) force-retired at fence deadline; debited 5e-06",
+          "debit": 5e-06
+        }
+      ],
+      "guard_violations": [],
+      "key_effects": [
+        "EPOCH_COMMITTED:1",
+        "EPOCH_COMMITTED:2",
+        "EPOCH_COMMITTED:3",
+        "OP_START_QUEUED",
+        "RELOCATE_CLEAN_APPLIED"
+      ],
       "final_component_states": [
         {
           "component_id": 0,
           "state": "RUNNING",
+          "eps_remaining": 0.0008376700000000023,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.0
         },
         {
           "component_id": 1,
           "state": "RUNNING",
+          "eps_remaining": 0.0008376700000000023,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.0
         }
       ]
     },
@@ -64,18 +109,37 @@
       "eps_remaining_final": 0.000996906000000002,
       "accumulated_hazards": 3.0939999999980166e-06,
       "epochs_committed": 0,
+      "incidents": [
+        {
+          "cycle": 18,
+          "tier": 4,
+          "kind": "HEADROOM_EXHAUSTED",
+          "component_id": 0,
+          "detail": "Epoch deadline window debit 0.00095 would violate suffix reserve (eps_remaining=0.000996906000000002, eps_suffix=0.00012657600000000002)",
+          "debit": 0.0
+        }
+      ],
+      "guard_violations": [],
+      "key_effects": [
+        "MODULE_FATAL_ABORT:trigger_comp=0,target_comp=1,cycle=18",
+        "OP_START_QUEUED"
+      ],
       "final_component_states": [
         {
           "component_id": 0,
           "state": "ABORTED",
+          "eps_remaining": 0.000996906000000002,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.00012657600000000002
         },
         {
           "component_id": 1,
           "state": "ABORTED",
+          "eps_remaining": 0.000996906000000002,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.00012657600000000002
         }
       ]
     },
@@ -86,18 +150,36 @@
       "eps_remaining_final": 0.0009982200000000006,
       "accumulated_hazards": 1.779999999999478e-06,
       "epochs_committed": 0,
+      "incidents": [
+        {
+          "cycle": 4,
+          "tier": 4,
+          "kind": "DEFECT_OUT_OF_ENVELOPE",
+          "component_id": 1,
+          "detail": "delta_next=(1, 2, 3, 4) not in admissible defect envelope D",
+          "debit": 0.0
+        }
+      ],
+      "guard_violations": [],
+      "key_effects": [
+        "MODULE_FATAL_ABORT:trigger_comp=1,target_comp=0,cycle=4"
+      ],
       "final_component_states": [
         {
           "component_id": 0,
           "state": "ABORTED",
+          "eps_remaining": 0.0009982200000000006,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.00012789
         },
         {
           "component_id": 1,
           "state": "ABORTED",
+          "eps_remaining": 0.0009982200000000006,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.00012789
         }
       ]
     },
@@ -108,18 +190,25 @@
       "eps_remaining_final": 0.000996620000000002,
       "accumulated_hazards": 3.3799999999979123e-06,
       "epochs_committed": 0,
+      "incidents": [],
+      "guard_violations": [],
+      "key_effects": [],
       "final_component_states": [
         {
           "component_id": 0,
           "state": "RUNNING",
+          "eps_remaining": 0.000996620000000002,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.000126214
         },
         {
           "component_id": 1,
           "state": "RUNNING",
+          "eps_remaining": 0.000996620000000002,
           "active_template_id": 1,
-          "p_cyc": 3.8e-09
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.000126214
         }
       ],
       "truncated": true,
@@ -149,6 +238,75 @@
           }
         ]
       }
+    },
+    "trace_unauthorized_epoch_commit": {
+      "exit_code": 1,
+      "verdict": "FAIL",
+      "total_cycles": 99,
+      "eps_remaining_final": 0.0008704060000000024,
+      "accumulated_hazards": 0.00012959399999999747,
+      "epochs_committed": 1,
+      "incidents": [],
+      "guard_violations": [
+        {
+          "cycle": 9,
+          "code": "SIM_EPOCH_UNAUTHORIZED_COMMIT",
+          "message": "Unauthorized EpochCommitEvent at cycle 9 for component 0 epoch 1 cannot bypass active EpochFence"
+        }
+      ],
+      "key_effects": [
+        "EPOCH_COMMITTED:1"
+      ],
+      "final_component_states": [
+        {
+          "component_id": 0,
+          "state": "RUNNING",
+          "eps_remaining": 0.0008704060000000024,
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.0
+        },
+        {
+          "component_id": 1,
+          "state": "RUNNING",
+          "eps_remaining": 0.0008704060000000024,
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.0
+        }
+      ]
+    },
+    "trace_deform_owner_switch": {
+      "exit_code": 0,
+      "verdict": "PASS",
+      "total_cycles": 99,
+      "eps_remaining_final": 0.0008548460000000009,
+      "accumulated_hazards": 0.00014515399999999896,
+      "epochs_committed": 0,
+      "incidents": [],
+      "guard_violations": [],
+      "key_effects": [
+        "DEFORM_IN_PLACE_APPLIED",
+        "OP_START_QUEUED"
+      ],
+      "final_component_states": [
+        {
+          "component_id": 0,
+          "state": "RUNNING",
+          "eps_remaining": 0.0008548460000000009,
+          "active_template_id": 1,
+          "p_cyc": 3.8e-09,
+          "eps_suffix": 0.0
+        },
+        {
+          "component_id": 1,
+          "state": "RUNNING",
+          "eps_remaining": 0.0008548460000000009,
+          "active_template_id": 2,
+          "p_cyc": 1.2e-08,
+          "eps_suffix": 0.0
+        }
+      ]
     }
   }
 }

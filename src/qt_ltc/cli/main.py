@@ -1601,6 +1601,7 @@ def _run_sim(args: argparse.Namespace) -> int:
                 ValueError,
                 TypeError,
                 OverflowError,
+                RecursionError,
             ) as exc:
                 raise LtcError.create(
                     ErrorCode.CLI_IO_ERROR,
