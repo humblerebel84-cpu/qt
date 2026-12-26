@@ -136,12 +136,19 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - Phase B Step 3 frontend & synthetic benchmarks (**`ADR-020`**, resolved):
   - [x] Pure-stdlib non-regex `src/qt_ltc/frontend/` (`pbc_circuit_v1`, `hardware_map_v1`, constrained OpenQASM 2 Clifford+T parser without `measure`/`barrier`/multi-bit `if`, direct-API semantic validation, and `qt-ltc compile`) plus unrolled synthetic benchmarks (`qft_3q`, `adder_4q`, `ising_3q`, `pbc_five_op` with hand-authored costs).
 
+## Track 1 (`v0.2.1`) — External Willow Calibration & Latency-Sensitivity Harness
+
+- [x] Checksum-verified external dataset manifest (`scripts/willow_external_manifest.json`, `willow_external_manifest_v1`, DOI `10.5281/zenodo.13273331`, 10 required relative paths, byte sizes, SHA-256 digests; zero `.b8` or external payloads checked into git).
+- [x] Hardened Track 1 study harness (`scripts/run_track1_latency_study.py`): fail-closed required-path and DOI validation before opening external inputs, transactional multi-file `--out-json`/`--out-md` staging/rollback with collision guard and structured exit code `2`, field-level hybrid/control provenance (`hardware_map_artifact_provenance = "synthetic"`, `dataset_provenance = "all_zero_synthetic_control"` for zero controls, dynamic caveats), byte-identical deterministic JSON/Markdown outputs (no embedded `elapsed_s`), cross-dataset shot-count validation, narrowed `FrontendError` handling, explicit `skipped_part_b_configs`, and `13`/`130` expected-count enforcement.
+- [x] Unit & regression suite (`tests/unit/test_v021_track1_study.py`, 19 tests): manifest coverage/DOI/malformed/tamper/TOCTOU checks, output collision, transactional rollback (single and double failure + fd leak guard), byte-identical JSON+Markdown determinism across repeated runs and worker counts, external orchestration contract, non-empty skip/default-manifest zero-skip enforcement, synthetic-smoke and replay-summary invariants, and narrowed exception handling.
+- [x] Verified external study write-up (`docs/TRACK1_WILLOW_LATENCY_STUDY.md`): 13 Part A static feasibility rows and 130 Part B replay cells × 1,000 shots (130,000 shots, `fail_count = 0`, `skipped_part_b_configs = []`) across real Willow `d=5`/`d=7` 31-round prefixes and all-zero synthetic controls.
+
 ## Known Limits & Deferred to `v1.1` / `v2.0` (With `qSink`)
 
 - Sequential single-stream runtime schedule under a module-global budget; parallel/partitioned per-component budgets deferred to `ltc` v2.0.
 - Constrained OpenQASM 2 subset (no `measure`, `barrier`, parametric gates, or multi-bit/inverted `if`).
 - Direct Python callers passing `>4,300`-digit integers to `validate_hardware_map_schema()` may hit Python's `str()` digit-conversion limit in `src/qt_ltc/verifier/engine.py:278-283`; JSON and CLI paths reject them earlier as `FRONTEND_SCHEMA_ERROR`.
-- External Willow validation data (`10.5281/zenodo.13273331`) stays outside git (`C:\scratch\willow\`); Track 1 latency sweeps will consume it via a checksum-verified external-data script.
+- External Willow validation data (`10.5281/zenodo.13273331`) stays strictly outside git (`C:\scratch\willow\`); reproduced locally via `scripts/run_track1_latency_study.py` against `scripts/willow_external_manifest.json`.
 - Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation (coupled with `qSink` multi-block code sinking).
 
 ---

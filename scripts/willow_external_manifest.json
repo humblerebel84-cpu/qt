@@ -1,0 +1,57 @@
+{
+  "schema_version": "willow_external_manifest_v1",
+  "source_doi": "10.5281/zenodo.13273331",
+  "provenance_note": "External Google Willow hardware syndrome and calibration artifacts live strictly outside this git repository (e.g., C:\\scratch\\willow\\). This manifest stores only relative paths, byte sizes, SHA-256 digests, and public DOI metadata; no .b8 files or external Zenodo payloads are checked into git.",
+  "files": [
+    {
+      "path": "d5_r30_meta_preview.json",
+      "size_bytes": 6497,
+      "sha256": "sha256:813e08140c81970b4fa1844880f64b721f0da24f56dcdfd17d8fd01244b5b563"
+    },
+    {
+      "path": "google_105Q_surface_code_d3_d5_d7/d5_at_q8_7/X/r30/detection_events.b8",
+      "size_bytes": 4500000,
+      "sha256": "sha256:90e27949e8b64f20f36a53f33c70d9284dc6ef97d6335c1df5b5080c0077da7e"
+    },
+    {
+      "path": "google_105Q_surface_code_d3_d5_d7/d7_at_q6_7/X/r30/detection_events.b8",
+      "size_bytes": 9000000,
+      "sha256": "sha256:c6de334aa5e44d0b7d40ba5b80c685860699cfbe6a8e13189e4fb0ebc8f63622"
+    },
+    {
+      "path": "step3_d5/inputs/policy.json",
+      "size_bytes": 304,
+      "sha256": "sha256:6763a15cc2f8979a7338880b99f23f7c7a7ed6c9be839a390ccc082b28983a17"
+    },
+    {
+      "path": "step3_d5/inputs/stall_prefill.json",
+      "size_bytes": 170,
+      "sha256": "sha256:67b916c57b1676a03d47d66ea357ad931f3dd752841aca6547e62f34336d398f"
+    },
+    {
+      "path": "step3_d7/d7_meta_preview.json",
+      "size_bytes": 12750,
+      "sha256": "sha256:6a24ebc63b046e8277ce6f6e3be99e2141ff87bce04c44ea70bad4868d14c43b"
+    },
+    {
+      "path": "track2_rerun/clean_zero_d5.b8",
+      "size_bytes": 4500000,
+      "sha256": "sha256:c4c97db14be9bc43d2f85ab6de46b253f974477affa0653a7f86c478992ba60e"
+    },
+    {
+      "path": "track2_rerun/clean_zero_d7.b8",
+      "size_bytes": 9000000,
+      "sha256": "sha256:177ffe9ef4bc54e6880afccabfbdb0273a15b89c0e663eabeeb8e9cda211f21f"
+    },
+    {
+      "path": "track2_rerun/inputs/willow_cal_d5_degraded_catalog.json",
+      "size_bytes": 998,
+      "sha256": "sha256:b9b98205f704fb97f399606c37be409794b01e9941ca2a9989cdfaec735d54ba"
+    },
+    {
+      "path": "track2_rerun/inputs/willow_cal_d7_w14_degraded_catalog.json",
+      "size_bytes": 1066,
+      "sha256": "sha256:925a5732b6582932864aa252e16d33eef8980e4349868a42b0757b715c5e89dc"
+    }
+  ]
+}
