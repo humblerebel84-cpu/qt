@@ -303,7 +303,7 @@ def test_m5d_undefined_cfg_targets_fail_closed(
 
 
 def test_m5d_windows_stdout_utf8_and_lf_and_version_alignment(m5d_tmp: Path) -> None:
-    """Finding 2 & 4: piped CLI stdout is strictly UTF-8 + Unix LF, and pyproject aligns to 0.2.0."""
+    """Finding 2 & 4: piped CLI stdout is strictly UTF-8 + Unix LF, and pyproject aligns to 0.2.1."""
     # Subprocess with raw bytes capture (no text=True, no PYTHONIOENCODING override!) to test OS defaults
     env = dict(os.environ)
     env.pop("PYTHONIOENCODING", None)

@@ -19,7 +19,7 @@ Implemented through `v0.2.1`:
 
 Benchmark provenance and external datasets:
 - Checked-in `tests/fixtures/sim/willow_schema_sample.*` and Step 3 benchmarks (`qft_3q`, `adder_4q`, `ising_3q`, `pbc_five_op`) are **synthetic** (hand-authored costs on Step 3 benchmarks; `SI1000` circuit noise is tied specifically to `qt-ltc synth-lut`).
-- Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repository (`<EXTERNAL_WILLOW_DIR>`, e.g., `C:\scratch\willow\`). Track 1 (`v0.2.1`) consumes them via [run_track1_latency_study.py](scripts/run_track1_latency_study.py) against [willow_external_manifest.json](scripts/willow_external_manifest.json) (results in [TRACK1_WILLOW_LATENCY_STUDY.md](docs/TRACK1_WILLOW_LATENCY_STUDY.md)) rather than checking dataset artifacts into git.
+- Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repository (`<EXTERNAL_WILLOW_DIR>`). Track 1 (`v0.2.1`) consumes them via [run_track1_latency_study.py](scripts/run_track1_latency_study.py) against [willow_external_manifest.json](scripts/willow_external_manifest.json) (results in [TRACK1_WILLOW_LATENCY_STUDY.md](docs/TRACK1_WILLOW_LATENCY_STUDY.md)) rather than checking dataset artifacts into git.
 
 Known limits and deferred items (`v1.1+` / `v2.0`):
 - Runtime schedule executes as a sequential single-stream program under a module-global budget (`ADR-018`); parallel/partitioned per-component budgets (`eps_max[c]`, `active_patches[c]`) are deferred to a future `ltc` v2.0.

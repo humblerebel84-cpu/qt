@@ -60,6 +60,10 @@ MANIFEST_SCHEMA_VERSION = "willow_external_manifest_v1"
 REPORT_SCHEMA_VERSION = "track1_latency_study_v1"
 EXTERNAL_DOI = "10.5281/zenodo.13273331"
 EXTERNAL_SYNDROME_PROVENANCE = f"external_google_willow_zenodo_{EXTERNAL_DOI}"
+EXPECTED_EXTERNAL_PROVENANCE = "google_willow_zenodo_real_hardware"
+EXPECTED_EXTERNAL_ROUNDS = 31
+EXPECTED_D5_DETECTORS = 720
+EXPECTED_D7_DETECTORS = 1440
 CONTROL_DATASET_PROVENANCE = "all_zero_synthetic_control"
 SYNTH_SAMPLE_PROVENANCE = "checked_in_synthetic_schema_sample"
 EXTERNAL_CATALOG_SOURCE = "external_google_willow_adr016_calibrated_catalogs"
@@ -290,9 +294,15 @@ def verify_external_manifest(willow_dir: Path, manifest_path: Path) -> VerifiedM
     first (as ``run_external_willow_study()`` does).
     """
     manifest = load_external_manifest(manifest_path)
-    if not willow_dir.is_dir():
+    try:
+        root_is_dir = willow_dir.is_dir()
+        resolved_root = willow_dir.resolve()
+    except OSError as exc:
+        raise ExternalManifestError(
+            f"Failed to inspect external Willow directory {willow_dir}: {exc}"
+        ) from exc
+    if not root_is_dir:
         raise ExternalManifestError(f"External Willow directory does not exist: {willow_dir}")
-    resolved_root = willow_dir.resolve()
     for entry in manifest.files:
         try:
             target = (resolved_root / Path(*entry.path.split("/"))).resolve()
@@ -756,7 +766,10 @@ def _run_tasks(
             )
             sys.stderr.flush()
     else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as executor:
+        executor = concurrent.futures.ProcessPoolExecutor(max_workers=workers)
+        futures: list[concurrent.futures.Future[tuple[int, dict[str, Any]] | _WorkerTaskError]] = []
+        cancel_on_exit = True
+        try:
             futures = [executor.submit(_execute_replay_cell_task_safe, task) for task in tasks]
             for fut in concurrent.futures.as_completed(futures):
                 outcome = fut.result()
@@ -770,6 +783,14 @@ def _run_tasks(
                     f"pass={res['pass_count']}/{res['shots']} ({time.monotonic() - t0:.1f}s)\n"
                 )
                 sys.stderr.flush()
+            cancel_on_exit = False
+        finally:
+            if cancel_on_exit:
+                for pending in futures:
+                    pending.cancel()
+                executor.shutdown(wait=True, cancel_futures=True)
+            else:
+                executor.shutdown(wait=True)
     indexed_results.sort(key=lambda pair: pair[0])
     return [res for _, res in indexed_results]
 
@@ -1041,6 +1062,9 @@ def _validate_external_dataset_meta(
     label: str,
     expected_doi: str,
     expected_distance: int,
+    expected_rounds: int,
+    expected_detectors: int,
+    expected_provenance: str,
 ) -> None:
     if meta.source_doi != expected_doi:
         raise ExternalManifestError(
@@ -1052,17 +1076,20 @@ def _validate_external_dataset_meta(
             f"Metadata code_distance mismatch for {label}: "
             f"expected {expected_distance}, got {meta.code_distance}"
         )
-    if meta.num_rounds < 1:
+    if meta.num_rounds != expected_rounds:
         raise ExternalManifestError(
-            f"Metadata num_rounds must be >= 1 for {label}, got {meta.num_rounds}"
+            f"Metadata num_rounds mismatch for {label}: "
+            f"expected {expected_rounds}, got {meta.num_rounds}"
         )
-    if meta.num_detectors < 1:
+    if meta.num_detectors != expected_detectors:
         raise ExternalManifestError(
-            f"Metadata num_detectors must be >= 1 for {label}, got {meta.num_detectors}"
+            f"Metadata num_detectors mismatch for {label}: "
+            f"expected {expected_detectors}, got {meta.num_detectors}"
         )
-    if not meta.provenance.strip() or meta.provenance == CONTROL_DATASET_PROVENANCE:
+    if meta.provenance != expected_provenance:
         raise ExternalManifestError(
-            f"Invalid hardware metadata provenance for {label}: {meta.provenance!r}"
+            f"Metadata provenance mismatch for {label}: "
+            f"expected {expected_provenance!r}, got {meta.provenance!r}"
         )
 
 
@@ -1104,12 +1131,18 @@ def run_external_willow_study(
         label="real_willow_d5_x_r30",
         expected_doi=manifest.source_doi,
         expected_distance=5,
+        expected_rounds=EXPECTED_EXTERNAL_ROUNDS,
+        expected_detectors=EXPECTED_D5_DETECTORS,
+        expected_provenance=EXPECTED_EXTERNAL_PROVENANCE,
     )
     _validate_external_dataset_meta(
         meta_d7,
         label="real_willow_d7_x_r30",
         expected_doi=manifest.source_doi,
         expected_distance=7,
+        expected_rounds=EXPECTED_EXTERNAL_ROUNDS,
+        expected_detectors=EXPECTED_D7_DETECTORS,
+        expected_provenance=EXPECTED_EXTERNAL_PROVENANCE,
     )
     control_meta_d5 = replace(
         meta_d5,
