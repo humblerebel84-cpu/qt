@@ -4,9 +4,9 @@ A machine-checkable Logical Timing Contract (`ltc` v1.0) verifier, canonicalizer
 
 ## Status
 
-**`v0.2.0` baseline (Milestones M0–M5 + `ADR-016`–`ADR-020`).** Lint, formatting, strict typing, unit/conformance/property tests, determinism/V10 checks, and packaged wheel smoke checks are enforced in CI on Linux and Windows.
+**`v0.2.1` baseline (Milestones M0–M5 + `ADR-016`–`ADR-020` + Track 1 Willow latency study).** Lint, formatting, strict typing, unit/conformance/property tests, determinism/V10 checks, and packaged wheel smoke checks are enforced in CI on Linux and Windows.
 
-Implemented in `v0.2.0`:
+Implemented through `v0.2.1`:
 - `ltc v1.0` MLIR verification (`V1`–`V10c` invariants) and default-deny `qir_ltc_projection_jcs_v1` QIR projection across **8** Draft 2020-12 JSON schemas (`profile_fingerprint`, `template_lut`, `witness_bundle`, `qir_projection`, `sim_audit_log`, `sim_stress_trace`, `pbc_circuit`, and `hardware_map`)
 - Deterministic MLIR canonicalization and dual-hash cryptographic witnessing (`verified_ir_hash`, `verified_qir_hash`, `witness_hash`)
 - LLVM QIR lowering and bitcode round-trip via `llvmlite`, plus the standalone `qir-canonical` CLI for `.ll`/`.bc` canonical JCS projection and `verified_qir_hash` auditing
@@ -19,7 +19,7 @@ Implemented in `v0.2.0`:
 
 Benchmark provenance and external datasets:
 - Checked-in `tests/fixtures/sim/willow_schema_sample.*` and Step 3 benchmarks (`qft_3q`, `adder_4q`, `ising_3q`, `pbc_five_op`) are **synthetic** (hand-authored costs on Step 3 benchmarks; `SI1000` circuit noise is tied specifically to `qt-ltc synth-lut`).
-- Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repository (`C:\scratch\willow\`). Track 1 latency sweeps will consume them via a checksum-verified external-data script rather than checking dataset artifacts into git.
+- Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repository (`<EXTERNAL_WILLOW_DIR>`, e.g., `C:\scratch\willow\`). Track 1 (`v0.2.1`) consumes them via [run_track1_latency_study.py](scripts/run_track1_latency_study.py) against [willow_external_manifest.json](scripts/willow_external_manifest.json) (results in [TRACK1_WILLOW_LATENCY_STUDY.md](docs/TRACK1_WILLOW_LATENCY_STUDY.md)) rather than checking dataset artifacts into git.
 
 Known limits and deferred items (`v1.1+` / `v2.0`):
 - Runtime schedule executes as a sequential single-stream program under a module-global budget (`ADR-018`); parallel/partitioned per-component budgets (`eps_max[c]`, `active_patches[c]`) are deferred to a future `ltc` v2.0.

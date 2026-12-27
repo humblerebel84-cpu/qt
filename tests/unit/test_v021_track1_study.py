@@ -7,13 +7,19 @@ import os
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
 from qt_ltc.frontend.types import FrontendError, HardwareMap
-from qt_ltc.sim.zenodo_replay import HeavyTailLatencyModel, ReplaySummary, SyndromeShot
+from qt_ltc.sim.zenodo_replay import (
+    HeavyTailLatencyModel,
+    ReplaySummary,
+    SyndromeShot,
+    ZenodoDatasetMeta,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = REPO_ROOT / "scripts" / "willow_external_manifest.json"
@@ -1318,3 +1324,247 @@ def test_synthetic_smoke_fails_closed_on_invariant_violation(
     assert "Synthetic smoke invariant violation" in capsys.readouterr().err
     assert not out_json.exists()
     assert not out_md.exists()
+
+
+def test_worker_exception_fidelity_and_broken_pool_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load_study_module()
+    model = HeavyTailLatencyModel(p_tail=0.0, tail_dist="pareto", tail_scale_ns=1.0, tail_alpha=2.0)
+    bad_tasks = [
+        mod._ReplayCellTask(
+            index=0,
+            circuit="qft_3q",
+            distance=7,
+            dataset_label="real_willow_d7_x_r30",
+            dataset_provenance=mod.EXTERNAL_SYNDROME_PROVENANCE,
+            eps_max=0.99,
+            regime_name="R0_clean_baseline",
+            latency_model=model,
+            stamped_mlir="not valid mlir",
+            stamped_witness="{}",
+            stress_trace_dict={"schema_version": "ltc_stress_trace_v1", "events": []},
+            shots=(SyndromeShot(shot_index=0, round_weights=(0,)),),
+            seed=42,
+        ),
+        mod._ReplayCellTask(
+            index=1,
+            circuit="qft_3q",
+            distance=7,
+            dataset_label="clean_zero_d7",
+            dataset_provenance=mod.CONTROL_DATASET_PROVENANCE,
+            eps_max=0.99,
+            regime_name="R0_clean_baseline",
+            latency_model=model,
+            stamped_mlir="not valid mlir",
+            stamped_witness="{}",
+            stress_trace_dict={"schema_version": "ltc_stress_trace_v1", "events": []},
+            shots=(SyndromeShot(shot_index=0, round_weights=(0,)),),
+            seed=42,
+        ),
+    ]
+
+    # Real spawned workers under workers=2 preserve LtcError class, code, and message.
+    # Run in a child interpreter with scripts/ on PYTHONPATH so Windows spawn can import
+    # run_track1_latency_study identically to CLI execution.
+    probe_code = (
+        "import run_track1_latency_study as mod\n"
+        "from qt_ltc.sim.zenodo_replay import HeavyTailLatencyModel, SyndromeShot\n"
+        "model = HeavyTailLatencyModel(p_tail=0.0, tail_dist='pareto', tail_scale_ns=1.0, tail_alpha=2.0)\n"
+        "tasks = [\n"
+        "    mod._ReplayCellTask(\n"
+        "        index=i, circuit='qft_3q', distance=7, dataset_label='clean_zero_d7',\n"
+        "        dataset_provenance=mod.CONTROL_DATASET_PROVENANCE, eps_max=0.99,\n"
+        "        regime_name='R0_clean_baseline', latency_model=model,\n"
+        "        stamped_mlir='not valid mlir', stamped_witness='{}',\n"
+        "        stress_trace_dict={'schema_version': 'ltc_stress_trace_v1', 'events': []},\n"
+        "        shots=(SyndromeShot(shot_index=0, round_weights=(0,)),), seed=42,\n"
+        "    )\n"
+        "    for i in (0, 1)\n"
+        "]\n"
+        "try:\n"
+        "    mod._run_tasks(tasks, workers=2, t0=0.0)\n"
+        "except RuntimeError as exc:\n"
+        "    print(f'CAPTURED:{type(exc).__name__}:{exc}')\n"
+        "else:\n"
+        "    raise SystemExit('expected RuntimeError from worker task')\n"
+    )
+    child_env = dict(os.environ)
+    scripts_dir = str(REPO_ROOT / "scripts")
+    existing_pp = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = (
+        f"{scripts_dir}{os.pathsep}{existing_pp}" if existing_pp else scripts_dir
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(REPO_ROOT),
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "CAPTURED:RuntimeError:" in proc.stdout
+    assert "failed with LtcError" in proc.stdout
+    assert "BrokenProcessPool" not in proc.stdout
+    assert "[" in proc.stdout and "]" in proc.stdout
+
+    # _execute_replay_cell_task_safe also preserves FrontendError code and message.
+    def _raise_frontend(task: Any) -> Any:
+        del task
+        raise FrontendError("FRONTEND_PARSE_ERROR", "worker frontend parse boom")
+
+    monkeypatch.setattr(mod, "_execute_replay_cell_task", _raise_frontend)
+    safe_err = mod._execute_replay_cell_task_safe(bad_tasks[0])
+    assert isinstance(safe_err, mod._WorkerTaskError)
+    assert safe_err.exc_class == "FrontendError"
+    assert safe_err.error_code == "FRONTEND_PARSE_ERROR"
+    assert "worker frontend parse boom" in safe_err.message
+
+    # main() catches BrokenProcessPool explicitly with [WORKER_POOL_ERROR] and exit 2.
+    def _raise_broken(**kwargs: Any) -> Any:
+        del kwargs
+        raise BrokenProcessPool("simulated pool crash")
+
+    monkeypatch.setattr(mod, "run_synthetic_smoke", _raise_broken)
+    out_json = tmp_path / "broken_pool" / "report.json"
+    rc = mod.main(
+        [
+            "--synthetic-smoke",
+            "--shots",
+            "1",
+            "--out-json",
+            str(out_json),
+        ]
+    )
+    assert rc == 2
+    assert "[WORKER_POOL_ERROR]" in capsys.readouterr().err
+    assert not out_json.exists()
+
+
+def test_verify_external_manifest_wraps_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load_study_module()
+    willow_dir, manifest_file = _create_complete_temp_willow_tree(tmp_path, mod)
+
+    def _deny_hash(path: Path) -> str:
+        raise PermissionError(f"denied reading {path.name}")
+
+    monkeypatch.setattr(mod, "_sha256_file", _deny_hash)
+    with pytest.raises(mod.ExternalManifestError, match="Failed to read external manifest file"):
+        mod.verify_external_manifest(willow_dir, manifest_file)
+
+    out_json = tmp_path / "oserr" / "report.json"
+    rc = mod.main(
+        [
+            "--willow-dir",
+            str(willow_dir),
+            "--manifest",
+            str(manifest_file),
+            "--out-json",
+            str(out_json),
+        ]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "[EXTERNAL_MANIFEST_ERROR]" in err
+    assert "Failed to read external manifest file" in err
+    assert not out_json.exists()
+
+
+def test_external_metadata_crosschecks_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load_study_module()
+    willow_dir, manifest_file = _create_complete_temp_willow_tree(tmp_path, mod)
+    out_json = tmp_path / "bad_meta" / "report.json"
+
+    real_load_meta = mod.load_zenodo_meta
+
+    # 1. Mismatched source_doi fails closed with [EXTERNAL_MANIFEST_ERROR] and exit 2.
+    def _bad_doi_meta(path: Path) -> ZenodoDatasetMeta:
+        if path.name == "d7_meta_preview.json":
+            return ZenodoDatasetMeta(
+                dataset_name="bad_doi",
+                provenance="google_willow_zenodo_real_hardware",
+                code_distance=7,
+                num_rounds=3,
+                num_detectors=24,
+                source_doi="10.5281/zenodo.99999999",
+            )
+        return cast(ZenodoDatasetMeta, real_load_meta(path))
+
+    monkeypatch.setattr(mod, "load_zenodo_meta", _bad_doi_meta)
+    with pytest.raises(mod.ExternalManifestError, match="Metadata source_doi mismatch"):
+        mod.run_external_willow_study(willow_dir, manifest_file, shots=2, seed=42, workers=1)
+    rc_doi = mod.main(
+        [
+            "--willow-dir",
+            str(willow_dir),
+            "--manifest",
+            str(manifest_file),
+            "--out-json",
+            str(out_json),
+        ]
+    )
+    assert rc_doi == 2
+    assert "[EXTERNAL_MANIFEST_ERROR]" in capsys.readouterr().err
+    assert not out_json.exists()
+
+    # 2. Mismatched code_distance (d=9 in d7 slot) fails closed before loading .b8 shots.
+    def _bad_dist_meta(path: Path) -> ZenodoDatasetMeta:
+        if path.name == "d7_meta_preview.json":
+            return ZenodoDatasetMeta(
+                dataset_name="bad_dist",
+                provenance="google_willow_zenodo_real_hardware",
+                code_distance=9,
+                num_rounds=3,
+                num_detectors=24,
+                source_doi=mod.EXTERNAL_DOI,
+            )
+        return cast(ZenodoDatasetMeta, real_load_meta(path))
+
+    def _forbidden_load_b8(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("load_b8_shots must not run when metadata cross-check fails")
+
+    monkeypatch.setattr(mod, "load_zenodo_meta", _bad_dist_meta)
+    monkeypatch.setattr(mod, "load_b8_shots", _forbidden_load_b8)
+    with pytest.raises(mod.ExternalManifestError, match="Metadata code_distance mismatch"):
+        mod.run_external_willow_study(willow_dir, manifest_file, shots=2, seed=42, workers=1)
+    rc_dist = mod.main(
+        [
+            "--willow-dir",
+            str(willow_dir),
+            "--manifest",
+            str(manifest_file),
+            "--out-json",
+            str(out_json),
+        ]
+    )
+    assert rc_dist == 2
+    assert "[EXTERNAL_MANIFEST_ERROR]" in capsys.readouterr().err
+    assert not out_json.exists()
+
+    # 3. Real hardware metadata tagged with control provenance fails closed.
+    def _bad_prov_meta(path: Path) -> ZenodoDatasetMeta:
+        if path.name == "d5_r30_meta_preview.json":
+            return ZenodoDatasetMeta(
+                dataset_name="bad_prov",
+                provenance=mod.CONTROL_DATASET_PROVENANCE,
+                code_distance=5,
+                num_rounds=3,
+                num_detectors=24,
+                source_doi=mod.EXTERNAL_DOI,
+            )
+        return cast(ZenodoDatasetMeta, real_load_meta(path))
+
+    monkeypatch.setattr(mod, "load_zenodo_meta", _bad_prov_meta)
+    with pytest.raises(mod.ExternalManifestError, match="Invalid hardware metadata provenance"):
+        mod.run_external_willow_study(willow_dir, manifest_file, shots=2, seed=42, workers=1)

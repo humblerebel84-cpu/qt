@@ -391,10 +391,10 @@ def test_m5d_windows_stdout_utf8_and_lf_and_version_alignment(m5d_tmp: Path) -> 
     assert b"\r\n" not in proc_verify_ok.stdout
     assert proc_verify_ok.stderr == b""
 
-    # 4. Finding 4: pyproject.toml version aligns with v0.2.0 release docs
+    # 4. Finding 4: pyproject.toml version aligns with v0.2.1 release docs
     pyproject_obj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     version = pyproject_obj["project"]["version"]
-    assert version == "0.2.0"
+    assert version == "0.2.1"
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert f"`v{version}`" in readme_text
 

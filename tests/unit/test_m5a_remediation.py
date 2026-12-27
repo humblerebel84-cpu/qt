@@ -911,7 +911,10 @@ def test_m5a_f10_docs_and_roadmap_reconciled() -> None:
     arch = (REPO_ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
     roadmap = (REPO_ROOT / "docs" / "ROADMAP.md").read_text(encoding="utf-8")
 
-    assert "**`v0.2.0` baseline (Milestones M0\u2013M5 + `ADR-016`\u2013`ADR-020`).**" in readme
+    assert (
+        "**`v0.2.1` baseline (Milestones M0\u2013M5 + `ADR-016`\u2013`ADR-020` + Track 1 Willow latency study).**"
+        in readme
+    )
     assert "zenodo_replay.py" in readme
     assert "### `qt-ltc sim`" in readme
     assert "### `qir-canonical`" in readme

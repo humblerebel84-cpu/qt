@@ -8,14 +8,14 @@ All numbers in this document are verified directly from the deterministic `track
 
 - **Baseline tag / commit:** `v0.2.0` (`6b16f729f9d1a3377ebefb8ef5291f2809e3c175`).
 - **Production changes:** None (`src/`, `schemas/`, `pyproject.toml`, and `docs/SPEC_LTC_V1.md` untouched).
-- **External dataset policy:** Raw `.b8` detection-event files, Zenodo archives, and calibrated external catalog JSONs remain strictly outside git (e.g., `C:\scratch\willow\`). The checked-in manifest `scripts/willow_external_manifest.json` (`willow_external_manifest_v1`) stores only relative paths, byte sizes, lowercase SHA-256 digests, and public DOI metadata (`10.5281/zenodo.13273331`).
+- **External dataset policy:** Raw `.b8` detection-event files, Zenodo archives, and calibrated external catalog JSONs remain strictly outside git (`<EXTERNAL_WILLOW_DIR>`, e.g., `C:\scratch\willow\`). The checked-in manifest `scripts/willow_external_manifest.json` (`willow_external_manifest_v1`) stores only relative paths, byte sizes, lowercase SHA-256 digests, and public DOI metadata (`10.5281/zenodo.13273331`).
 - **Fail-closed verification:** Before opening any input under `--willow-dir`, `validate_required_external_manifest()` verifies `source_doi == "10.5281/zenodo.13273331"` and exact presence of all 10 required relative paths (`REQUIRED_EXTERNAL_PATHS`), then `verify_external_manifest()` validates exact byte sizes and SHA-256 digests for all 10 files (followed by manifest-equality revalidation). Precondition: `--willow-dir` and the manifest must remain immutable during a run because `load_zenodo_meta` / `load_b8_shots` open verified filesystem paths directly.
 
 ### Exact Reproduction Command
 
 ```powershell
 .\.venv\Scripts\python.exe -B scripts\run_track1_latency_study.py `
-  --willow-dir C:\scratch\willow `
+  --willow-dir <EXTERNAL_WILLOW_DIR> `
   --out-json "$env:TEMP\track1_willow_run_v2\report.json" `
   --out-md "$env:TEMP\track1_willow_run_v2\report.md" `
   --shots 1000 --seed 42 --workers 16
@@ -27,7 +27,7 @@ Observed CLI status line (runtime timing is emitted only to stdout/stderr, never
 TRACK1_OK mode=external_willow shots=1000 part_a=13 part_b=130 elapsed_s=445.739
 ```
 
-Report header metadata: `schema_version = "track1_latency_study_v1"`, `mode = "external_willow"`, `seed = 42`, `shots_per_cell = 1000`, `shot_offset = 0`, `manifest_verified = true`, `manifest_file_count = 10`, `skipped_part_b_configs = []`.
+Report header metadata: `schema_version = "track1_latency_study_v1"`, `mode = "external_willow"`, `seed = 42`, `shots_per_cell = 1000`, `shot_offset = 0`, `manifest_verified = true`, `manifest_file_count = 10`, `skipped_part_b_configs = []`. Note: `--shots` specifies the maximum number of shots loaded per dataset starting at `--shot-offset`, and `shots_per_cell` records the actual verified common count loaded across all datasets.
 
 ## 2. Hybrid Provenance Separation
 

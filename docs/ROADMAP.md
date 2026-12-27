@@ -1,8 +1,8 @@
-# Roadmap (`qt-ltc` v0.2.0 / v1.0)
+# Roadmap (`qt-ltc` v0.2.1 / v1.0)
 
 Work strictly in milestone order. A milestone is **DONE** only when every listed exit criterion passes via automated tests on Windows.
 
-**Current baseline:** `v0.2.0` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-020`; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`).
+**Current baseline:** `v0.2.1` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-020` and Track 1 Willow latency study; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`).
 
 ---
 
@@ -108,7 +108,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
   - Randomized stateful FSM safety/liveness checks, full-runtime `simulate()` safety/liveness properties, `sim_audit_log.schema.json` corpus validation, and cross-`PYTHONHASHSEED` determinism checks.
 - **M5c — Zenodo replay adapter & `qt-ltc sim` CLI (`src/qt_ltc/sim/zenodo_replay.py`, complete and verified):**
   - Offline `.b8` LSB-first bit-packed decoder and JSON/JSONL per-round syndrome weight trace loader alongside overflow-safe parameterized `HeavyTailLatencyModel` $S(t \mid \delta, w)$, full syndrome-horizon cycle advancement (`max(planned_end_cycle, len(round_weights))`), and `qt-ltc sim` CLI subcommand + `wheel-smoke` CI coverage. (The 8 files in `src/qt_ltc/sim/` have **no direct third-party imports**; transitive dependency on `jsonschema`/`referencing` enters via `qt_ltc.verifier.engine`.)
-  - Checked-in `tests/fixtures/sim/willow_schema_sample.*` is **synthetic** (`synthetic_zenodo_schema_sample`). Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repo (`C:\scratch\willow\`); Track 1 latency sweeps will consume them via a checksum-verified external-data script rather than checking dataset artifacts into git.
+  - Checked-in `tests/fixtures/sim/willow_schema_sample.*` is **synthetic** (`synthetic_zenodo_schema_sample`). Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repo (`<EXTERNAL_WILLOW_DIR>`, e.g., `C:\scratch\willow\`); Track 1 (`v0.2.1`) consumes them via `scripts/run_track1_latency_study.py` against `scripts/willow_external_manifest.json` rather than checking dataset artifacts into git.
 - **M5d — Standalone `qir-canonical` & `v0.1.0` release wrap-up (complete and verified):**
   - Standalone `qir-canonical` CLI (`src/qt_ltc/cli/qir_canonical.py`) supporting `.ll`/`.bc` inputs, `--strip-witness-hash` (the strict `schemas/qir_projection.schema.json`-conforming path enforcing `admitted[11] == ""` matching V10b `verified_qir_hash`) and default stamped mode (`qir_ltc_projection_jcs_v1_stamped`, valid only with `allow_stamped_witness_hash=True` — raw JSON keeps `projection_version = "qir_ltc_projection_jcs_v1"` with a nonblank `module_metadata.admitted[11]`, which fails strict `schemas/qir_projection.schema.json:65`), `--hash-only`, atomic non-same-file `--out`, and UTF-8 LF stdout/stderr output.
   - CI `wheel-smoke` parity assertions (`qir-canonical <admitted.ll|admitted.bc> --strip-witness-hash --hash-only == verified_qir_hash`) and engineering field survey (`docs/FIELD_SURVEY_2026.md`).
@@ -140,7 +140,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 
 - [x] Checksum-verified external dataset manifest (`scripts/willow_external_manifest.json`, `willow_external_manifest_v1`, DOI `10.5281/zenodo.13273331`, 10 required relative paths, byte sizes, SHA-256 digests; zero `.b8` or external payloads checked into git).
 - [x] Hardened Track 1 study harness (`scripts/run_track1_latency_study.py`): fail-closed required-path and DOI validation before opening external inputs, transactional multi-file `--out-json`/`--out-md` staging/rollback with collision guard and structured exit code `2`, field-level hybrid/control provenance (`hardware_map_artifact_provenance = "synthetic"`, `dataset_provenance = "all_zero_synthetic_control"` for zero controls, dynamic caveats), byte-identical deterministic JSON/Markdown outputs (no embedded `elapsed_s`), cross-dataset shot-count validation, narrowed `FrontendError` handling, explicit `skipped_part_b_configs`, and `13`/`130` expected-count enforcement.
-- [x] Unit & regression suite (`tests/unit/test_v021_track1_study.py`, 19 tests): manifest coverage/DOI/malformed/tamper/TOCTOU checks, output collision, transactional rollback (single and double failure + fd leak guard), byte-identical JSON+Markdown determinism across repeated runs and worker counts, external orchestration contract, non-empty skip/default-manifest zero-skip enforcement, synthetic-smoke and replay-summary invariants, and narrowed exception handling.
+- [x] Unit & regression suite (`tests/unit/test_v021_track1_study.py`, 22 tests): manifest coverage/DOI/malformed/tamper/TOCTOU/`OSError` checks, output collision, transactional rollback (single and double failure + fd leak guard), byte-identical JSON+Markdown determinism across repeated runs and worker counts, worker exception fidelity and `BrokenProcessPool` handling, external metadata cross-checks, external orchestration contract, non-empty skip/default-manifest zero-skip enforcement, synthetic-smoke and replay-summary invariants, and narrowed exception handling.
 - [x] Verified external study write-up (`docs/TRACK1_WILLOW_LATENCY_STUDY.md`): 13 Part A static feasibility rows and 130 Part B replay cells × 1,000 shots (130,000 shots, `fail_count = 0`, `skipped_part_b_configs = []`) across real Willow `d=5`/`d=7` 31-round prefixes and all-zero synthetic controls.
 
 ## Known Limits & Deferred to `v1.1` / `v2.0` (With `qSink`)
@@ -148,7 +148,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - Sequential single-stream runtime schedule under a module-global budget; parallel/partitioned per-component budgets deferred to `ltc` v2.0.
 - Constrained OpenQASM 2 subset (no `measure`, `barrier`, parametric gates, or multi-bit/inverted `if`).
 - Direct Python callers passing `>4,300`-digit integers to `validate_hardware_map_schema()` may hit Python's `str()` digit-conversion limit in `src/qt_ltc/verifier/engine.py:278-283`; JSON and CLI paths reject them earlier as `FRONTEND_SCHEMA_ERROR`.
-- External Willow validation data (`10.5281/zenodo.13273331`) stays strictly outside git (`C:\scratch\willow\`); reproduced locally via `scripts/run_track1_latency_study.py` against `scripts/willow_external_manifest.json`.
+- External Willow validation data (`10.5281/zenodo.13273331`) stays strictly outside git (`<EXTERNAL_WILLOW_DIR>`, e.g., `C:\scratch\willow\`); reproduced locally via `scripts/run_track1_latency_study.py` against `scripts/willow_external_manifest.json`.
 - Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation (coupled with `qSink` multi-block code sinking).
 
 ---

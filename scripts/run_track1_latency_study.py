@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
@@ -41,6 +42,7 @@ from qt_ltc.sim.zenodo_replay import (
     HeavyTailLatencyModel,
     ReplaySummary,
     SyndromeShot,
+    ZenodoDatasetMeta,
     load_b8_shots,
     load_zenodo_meta,
     replay_zenodo_slice,
@@ -292,23 +294,44 @@ def verify_external_manifest(willow_dir: Path, manifest_path: Path) -> VerifiedM
         raise ExternalManifestError(f"External Willow directory does not exist: {willow_dir}")
     resolved_root = willow_dir.resolve()
     for entry in manifest.files:
-        target = (resolved_root / Path(*entry.path.split("/"))).resolve()
+        try:
+            target = (resolved_root / Path(*entry.path.split("/"))).resolve()
+        except OSError as exc:
+            raise ExternalManifestError(
+                f"Failed to resolve external manifest path {entry.path!r}: {exc}"
+            ) from exc
         try:
             _ = target.relative_to(resolved_root)
         except ValueError as exc:
             raise ExternalManifestError(
                 f"Manifest path escapes --willow-dir: {entry.path!r}"
             ) from exc
-        if not target.is_file():
+        try:
+            is_file = target.is_file()
+        except OSError as exc:
+            raise ExternalManifestError(
+                f"Failed to inspect external manifest file {entry.path}: {exc}"
+            ) from exc
+        if not is_file:
             raise ExternalManifestError(
                 f"Missing external manifest file: {entry.path} (expected under {willow_dir})"
             )
-        actual_size = target.stat().st_size
+        try:
+            actual_size = target.stat().st_size
+        except OSError as exc:
+            raise ExternalManifestError(
+                f"Failed to stat external manifest file {entry.path}: {exc}"
+            ) from exc
         if actual_size != entry.size_bytes:
             raise ExternalManifestError(
                 f"Size mismatch for {entry.path}: expected {entry.size_bytes} bytes, got {actual_size}"
             )
-        actual_hash = _sha256_file(target)
+        try:
+            actual_hash = _sha256_file(target)
+        except OSError as exc:
+            raise ExternalManifestError(
+                f"Failed to read external manifest file {entry.path}: {exc}"
+            ) from exc
         if actual_hash != entry.sha256:
             raise ExternalManifestError(
                 f"SHA-256 mismatch for {entry.path}: expected {entry.sha256}, got {actual_hash}"
@@ -734,9 +757,12 @@ def _run_tasks(
             sys.stderr.flush()
     else:
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(_execute_replay_cell_task, task) for task in tasks]
+            futures = [executor.submit(_execute_replay_cell_task_safe, task) for task in tasks]
             for fut in concurrent.futures.as_completed(futures):
-                idx, res = fut.result()
+                outcome = fut.result()
+                if isinstance(outcome, _WorkerTaskError):
+                    raise RuntimeError(_format_worker_error(outcome))
+                idx, res = outcome
                 indexed_results.append((idx, res))
                 sys.stderr.write(
                     f"[{len(indexed_results)}/{total_tasks}] {res['circuit']} d={res['distance']} "
@@ -956,6 +982,19 @@ class _ReplayCellTask:
     seed: int
 
 
+@dataclass(frozen=True, slots=True)
+class _WorkerTaskError:
+    index: int
+    exc_class: str
+    error_code: str | None
+    message: str
+
+
+def _format_worker_error(err: _WorkerTaskError) -> str:
+    code_part = f" [{err.error_code}]" if err.error_code is not None else ""
+    return f"Replay worker task {err.index} failed with {err.exc_class}{code_part}: {err.message}"
+
+
 def _execute_replay_cell_task(task: _ReplayCellTask) -> tuple[int, dict[str, Any]]:
     parsed = parse_stress_trace_mapping(cast(Mapping[str, object], task.stress_trace_dict))
     base_stress_events = tuple(ScheduledStressEvent(cycle=ev.cycle, event=ev) for ev in parsed)
@@ -974,6 +1013,57 @@ def _execute_replay_cell_task(task: _ReplayCellTask) -> tuple[int, dict[str, Any
         seed=task.seed,
     )
     return task.index, result
+
+
+def _execute_replay_cell_task_safe(
+    task: _ReplayCellTask,
+) -> tuple[int, dict[str, Any]] | _WorkerTaskError:
+    try:
+        return _execute_replay_cell_task(task)
+    except Exception as exc:
+        if isinstance(exc, LtcError):
+            code: str | None = exc.diagnostic.code.value
+        elif isinstance(exc, FrontendError):
+            code = exc.code
+        else:
+            code = None
+        return _WorkerTaskError(
+            index=task.index,
+            exc_class=type(exc).__name__,
+            error_code=code,
+            message=str(exc),
+        )
+
+
+def _validate_external_dataset_meta(
+    meta: ZenodoDatasetMeta,
+    *,
+    label: str,
+    expected_doi: str,
+    expected_distance: int,
+) -> None:
+    if meta.source_doi != expected_doi:
+        raise ExternalManifestError(
+            f"Metadata source_doi mismatch for {label}: "
+            f"expected {expected_doi!r}, got {meta.source_doi!r}"
+        )
+    if meta.code_distance != expected_distance:
+        raise ExternalManifestError(
+            f"Metadata code_distance mismatch for {label}: "
+            f"expected {expected_distance}, got {meta.code_distance}"
+        )
+    if meta.num_rounds < 1:
+        raise ExternalManifestError(
+            f"Metadata num_rounds must be >= 1 for {label}, got {meta.num_rounds}"
+        )
+    if meta.num_detectors < 1:
+        raise ExternalManifestError(
+            f"Metadata num_detectors must be >= 1 for {label}, got {meta.num_detectors}"
+        )
+    if not meta.provenance.strip() or meta.provenance == CONTROL_DATASET_PROVENANCE:
+        raise ExternalManifestError(
+            f"Invalid hardware metadata provenance for {label}: {meta.provenance!r}"
+        )
 
 
 def run_external_willow_study(
@@ -1009,6 +1099,18 @@ def run_external_willow_study(
 
     meta_d5 = load_zenodo_meta(willow_dir / _REL_D5_META)
     meta_d7 = load_zenodo_meta(willow_dir / _REL_D7_META)
+    _validate_external_dataset_meta(
+        meta_d5,
+        label="real_willow_d5_x_r30",
+        expected_doi=manifest.source_doi,
+        expected_distance=5,
+    )
+    _validate_external_dataset_meta(
+        meta_d7,
+        label="real_willow_d7_x_r30",
+        expected_doi=manifest.source_doi,
+        expected_distance=7,
+    )
     control_meta_d5 = replace(
         meta_d5,
         dataset_name="clean_zero_d5",
@@ -1422,7 +1524,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--shots",
         type=int,
         default=None,
-        help="Shots per replay cell (default: 1000 for --willow-dir, 5 for --synthetic-smoke)",
+        help=(
+            "Maximum shots loaded per replay dataset from --shot-offset "
+            "(default: 1000 for --willow-dir, 5 for --synthetic-smoke); "
+            "capped by available shots"
+        ),
     )
     parser.add_argument(
         "--shot-offset",
@@ -1553,6 +1659,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_outputs(report, out_json=args.out_json, out_md=args.out_md)
     except ExternalManifestError as exc:
         sys.stderr.write(f"error: [EXTERNAL_MANIFEST_ERROR] {exc}\n")
+        return 2
+    except BrokenProcessPool as exc:
+        sys.stderr.write(f"error: [WORKER_POOL_ERROR] Replay worker process pool broke: {exc}\n")
         return 2
     except (OSError, ValueError, RuntimeError, LtcError) as exc:
         sys.stderr.write(f"error: {exc}\n")
