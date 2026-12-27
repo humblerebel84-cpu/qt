@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import copy
+import json
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from pathlib import Path
+from typing import Literal, NoReturn
 
 from qt_ltc.core.errors import ErrorCode
-from qt_ltc.core.jcs_hash import JsonValue
+from qt_ltc.core.jcs_hash import MAX_SAFE_INT, JsonValue
 from qt_ltc.core.model import (
     AdmittedContract,
     DefectEnvelope,
@@ -28,6 +32,181 @@ type SlotPhase = Literal["ISOLATED", "MERGE_COMMITTED", "ENTANGLED"]
 type EpochState = Literal["OPEN", "DRAINING", "COMMITTED"]
 type BranchPolicy = Literal["worst_case", "seeded"]
 type SeamBatchMode = Literal["full_batch", "refill"]
+
+MAX_PARALLEL_FACTORIES: int = 1_024
+MAX_ATTEMPT_CYC: int = 1_000_000
+MAX_INITIAL_READY_STATES: int = 1_000_000
+MAX_CULTIVATION_WAIT_CYC: int = 1_000_000
+MAX_CULTIVATION_DISCARDS_PER_OP: int = 100_000
+MAX_CULTIVATION_DISCARDS_PER_RUN: int = 250_000
+
+_CULTIVATION_KEYS: frozenset[str] = frozenset(
+    {
+        "p_accept",
+        "attempt_cyc",
+        "parallel_factories",
+        "initial_ready_states",
+        "max_wait_cyc",
+    }
+)
+
+
+def _reject_cultivation_json_constant(token: str) -> NoReturn:
+    raise ValueError(f"Non-standard JSON constant {token!r} is forbidden in cultivation model")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key {key!r} in cultivation model")
+        obj[key] = value
+    return obj
+
+
+def _require_cultivation_plain_int(
+    value: object,
+    *,
+    name: str,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"CultivationModel.{name} must be a plain integer")
+    if value < 0 or value > MAX_SAFE_INT:
+        raise ValueError(f"CultivationModel.{name} must be in [0, {MAX_SAFE_INT}], got {value}")
+    if value < minimum or value > maximum:
+        raise ValueError(f"CultivationModel.{name} must be in [{minimum}, {maximum}], got {value}")
+    return value
+
+
+def _require_cultivation_p_accept(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("CultivationModel.p_accept must be a finite number in (0.0, 1.0]")
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError("CultivationModel.p_accept overflows IEEE-754 binary64 float") from exc
+    if not math.isfinite(fval) or fval <= 0.0 or fval > 1.0:
+        raise ValueError(f"CultivationModel.p_accept must be in (0.0, 1.0], got {value!r}")
+    return fval
+
+
+@dataclass(frozen=True, slots=True)
+class CultivationModel:
+    """Opt-in magic-state cultivation post-selection and retry stress model (ADR-021)."""
+
+    p_accept: float
+    attempt_cyc: int
+    parallel_factories: int = 1
+    initial_ready_states: int = 0
+    max_wait_cyc: int | None = None
+
+    def __post_init__(self) -> None:
+        p = _require_cultivation_p_accept(self.p_accept)
+        object.__setattr__(self, "p_accept", p)
+        attempt = _require_cultivation_plain_int(
+            self.attempt_cyc,
+            name="attempt_cyc",
+            minimum=1,
+            maximum=MAX_ATTEMPT_CYC,
+        )
+        factories = _require_cultivation_plain_int(
+            self.parallel_factories,
+            name="parallel_factories",
+            minimum=1,
+            maximum=MAX_PARALLEL_FACTORIES,
+        )
+        _require_cultivation_plain_int(
+            self.initial_ready_states,
+            name="initial_ready_states",
+            minimum=0,
+            maximum=MAX_INITIAL_READY_STATES,
+        )
+        if self.max_wait_cyc is not None:
+            wait = _require_cultivation_plain_int(
+                self.max_wait_cyc,
+                name="max_wait_cyc",
+                minimum=0,
+                maximum=MAX_CULTIVATION_WAIT_CYC,
+            )
+            max_waves_per_op = 1 if wait == 0 else 1 + ((wait - 1) // attempt)
+            worst_case_discards = max_waves_per_op * factories
+            if worst_case_discards > MAX_CULTIVATION_DISCARDS_PER_OP:
+                raise ValueError(
+                    "CultivationModel worst-case discards per op "
+                    f"({worst_case_discards}) exceeds "
+                    f"MAX_CULTIVATION_DISCARDS_PER_OP ({MAX_CULTIVATION_DISCARDS_PER_OP})"
+                )
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> CultivationModel:
+        if not isinstance(raw, Mapping):
+            raise ValueError("Cultivation model JSON must be an object")
+        non_str_keys = [key for key in raw if not isinstance(key, str)]
+        if non_str_keys:
+            raise ValueError(f"Cultivation model keys must be strings, got {non_str_keys!r}")
+        unknown = sorted(set(raw.keys()) - _CULTIVATION_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown key(s) in cultivation model: {unknown!r}")
+        for req in ("p_accept", "attempt_cyc"):
+            if req not in raw:
+                raise ValueError(f"Missing required field {req!r} in cultivation model")
+        parallel_raw = raw.get("parallel_factories", 1)
+        ready_raw = raw.get("initial_ready_states", 0)
+        max_wait_raw = raw.get("max_wait_cyc")
+        p_accept = _require_cultivation_p_accept(raw["p_accept"])
+        attempt_cyc = _require_cultivation_plain_int(
+            raw["attempt_cyc"],
+            name="attempt_cyc",
+            minimum=1,
+            maximum=MAX_ATTEMPT_CYC,
+        )
+        parallel_factories = _require_cultivation_plain_int(
+            parallel_raw,
+            name="parallel_factories",
+            minimum=1,
+            maximum=MAX_PARALLEL_FACTORIES,
+        )
+        initial_ready_states = _require_cultivation_plain_int(
+            ready_raw,
+            name="initial_ready_states",
+            minimum=0,
+            maximum=MAX_INITIAL_READY_STATES,
+        )
+        max_wait_cyc = (
+            None
+            if max_wait_raw is None
+            else _require_cultivation_plain_int(
+                max_wait_raw,
+                name="max_wait_cyc",
+                minimum=0,
+                maximum=MAX_CULTIVATION_WAIT_CYC,
+            )
+        )
+        return cls(
+            p_accept=p_accept,
+            attempt_cyc=attempt_cyc,
+            parallel_factories=parallel_factories,
+            initial_ready_states=initial_ready_states,
+            max_wait_cyc=max_wait_cyc,
+        )
+
+
+def load_cultivation_model(path: Path | str) -> CultivationModel:
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    try:
+        raw = json.loads(
+            text,
+            parse_constant=_reject_cultivation_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except RecursionError as exc:
+        raise ValueError(f"Cultivation model JSON nesting too deep in {p}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Cultivation model in {p} must be a JSON object")
+    return CultivationModel.from_dict(raw)
 
 
 @dataclass(frozen=True, slots=True)

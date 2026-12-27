@@ -397,6 +397,14 @@ def _build_parser() -> _SafeArgumentParser:
         help="Optional HeavyTailLatencyModel JSON configuration",
     )
     sim_cmd.add_argument(
+        "--cultivation-model",
+        required=False,
+        type=Path,
+        default=None,
+        dest="cultivation_model",
+        help="Optional CultivationModel JSON configuration",
+    )
+    sim_cmd.add_argument(
         "--stress-events",
         required=False,
         type=Path,
@@ -1541,7 +1549,12 @@ def _emit_sim_error(exc: LtcError, *, as_json: bool) -> int:
 def _run_sim(args: argparse.Namespace) -> int:
     from qt_ltc.cli.stress_trace import load_stress_trace_file
     from qt_ltc.sim.simulator import simulate
-    from qt_ltc.sim.types import ScheduledStressEvent, SimConfig
+    from qt_ltc.sim.types import (
+        CultivationModel,
+        ScheduledStressEvent,
+        SimConfig,
+        load_cultivation_model,
+    )
     from qt_ltc.sim.zenodo_replay import (
         HeavyTailLatencyModel,
         load_b8_shots,
@@ -1556,6 +1569,7 @@ def _run_sim(args: argparse.Namespace) -> int:
     replay_path: Path | None = args.replay
     replay_meta_path: Path | None = args.replay_meta
     latency_model_path: Path | None = args.latency_model
+    cultivation_model_path: Path | None = args.cultivation_model
     stress_events_path: Path | None = args.stress_events
     shots_count: int = args.shots
     shot_offset: int = args.shot_offset
@@ -1572,6 +1586,7 @@ def _run_sim(args: argparse.Namespace) -> int:
             ("--replay", replay_path),
             ("--replay-meta", replay_meta_path),
             ("--latency-model", latency_model_path),
+            ("--cultivation-model", cultivation_model_path),
             ("--stress-events", stress_events_path),
         ):
             if path is not None and not path.is_file():
@@ -1656,6 +1671,25 @@ def _run_sim(args: argparse.Namespace) -> int:
                 tail_alpha=2.0,
             )
 
+        cultivation_model: CultivationModel | None = None
+        if cultivation_model_path is not None:
+            try:
+                cultivation_model = load_cultivation_model(cultivation_model_path)
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ValueError,
+                OverflowError,
+                RecursionError,
+            ) as exc:
+                raise LtcError.create(
+                    ErrorCode.CLI_IO_ERROR,
+                    "CLI_IO",
+                    f"Invalid --cultivation-model configuration {cultivation_model_path}: {exc}",
+                    location=str(cultivation_model_path),
+                ) from exc
+
         sim_cfg = SimConfig(branch_policy=branch_policy, seed=seed)
 
         scheduled_stress_events: tuple[ScheduledStressEvent, ...] = ()
@@ -1688,6 +1722,7 @@ def _run_sim(args: argparse.Namespace) -> int:
                 stress_events=scheduled_stress_events,
                 config=sim_cfg,
                 max_cycles=max_cycles,
+                cultivation_model=cultivation_model,
             )
             audit_payload = sim_result.to_audit_log()
             out_text = json.dumps(audit_payload, indent=2, ensure_ascii=False) + "\n"
@@ -1788,6 +1823,7 @@ def _run_sim(args: argparse.Namespace) -> int:
             config=sim_cfg,
             seed=seed,
             max_cycles=max_cycles,
+            cultivation_model=cultivation_model,
             base_stress_events=scheduled_stress_events,
         )
         summary_dict = replay_summary.to_dict()
