@@ -143,6 +143,10 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - [x] Unit & regression suite (`tests/unit/test_v021_track1_study.py`, 25 tests): manifest coverage/DOI/malformed/tamper/TOCTOU/`OSError` (file and root) checks, output collision, transactional rollback (single and double failure + fd leak guard), byte-identical JSON+Markdown determinism across repeated runs and worker counts, worker exception fidelity, queued-future cancellation on worker error, and `BrokenProcessPool` handling, strict external metadata cross-checks, external orchestration contract, non-empty skip/default-manifest zero-skip enforcement, synthetic-smoke and replay-summary invariants, and narrowed exception handling.
 - [x] Verified external study write-up (`docs/TRACK1_WILLOW_LATENCY_STUDY.md`): 13 Part A static feasibility rows and 130 Part B replay cells × 1,000 shots (130,000 shots, `fail_count = 0`, `skipped_part_b_configs = []`) across real Willow `d=5`/`d=7` 31-round prefixes and all-zero synthetic controls.
 
+## Track 2A (`v0.3.0`, `ADR-021`) — Magic-State Cultivation Post-Selection & Retry Stress Model
+
+- [ ] **Locked ADR (implementation pending):** [ADR-021](DECISIONS.md) specifies the opt-in pure-stdlib `CultivationModel` (`src/qt_ltc/sim/types.py`, with per-field/aggregate discard ceilings and `__post_init__` validation), unified pre-launch `ltc.t_inject` cursor gating (`planned_start_cycles[op_cursor] + schedule_shift_cyc == cycle`), `ADR-018` single-debit hazard conservation, parallel-factory `Tier1DiscardEvent` rotation accounting, module-fatal `CULTIVATION_WAIT_TIMEOUT` aborts, single-source `simulate()` persistent per-op RNG seed derivation, `replay_zenodo_slice(..., cultivation_model=...)` forwarding, and `--cultivation-model` CLI wiring with zero changes to all 8 frozen `ltc` v1.0 schemas. Lands before Track 2B (OpenQASM 3 subset) and Track 3 (`ltc` v2.0 RFC).
+
 ## Known Limits & Deferred to `v1.1` / `v2.0` (With `qSink`)
 
 - Sequential single-stream runtime schedule under a module-global budget; parallel/partitioned per-component budgets deferred to `ltc` v2.0.
