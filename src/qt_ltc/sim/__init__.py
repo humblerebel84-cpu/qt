@@ -40,6 +40,12 @@ from qt_ltc.sim.scheduler import (
 )
 from qt_ltc.sim.simulator import simulate
 from qt_ltc.sim.types import (
+    MAX_ATTEMPT_CYC,
+    MAX_CULTIVATION_DISCARDS_PER_OP,
+    MAX_CULTIVATION_DISCARDS_PER_RUN,
+    MAX_CULTIVATION_WAIT_CYC,
+    MAX_INITIAL_READY_STATES,
+    MAX_PARALLEL_FACTORIES,
     ActiveMerge,
     BufferHeraldResult,
     BufferSlot,
@@ -50,6 +56,7 @@ from qt_ltc.sim.types import (
     CommitSeamEvent,
     ComponentState,
     ComponentStateName,
+    CultivationModel,
     DefectEvent,
     EpochCommitEvent,
     EpochCompletion,
@@ -75,6 +82,7 @@ from qt_ltc.sim.types import (
     VerdictLateEvent,
     VerdictOntimeEvent,
     WaitTimeoutEvent,
+    load_cultivation_model,
 )
 from qt_ltc.sim.zenodo_replay import (
     HeavyTailLatencyModel,
@@ -90,6 +98,12 @@ from qt_ltc.sim.zenodo_replay import (
 )
 
 __all__ = [
+    "MAX_ATTEMPT_CYC",
+    "MAX_CULTIVATION_DISCARDS_PER_OP",
+    "MAX_CULTIVATION_DISCARDS_PER_RUN",
+    "MAX_CULTIVATION_WAIT_CYC",
+    "MAX_INITIAL_READY_STATES",
+    "MAX_PARALLEL_FACTORIES",
     "PRIORITY_BUFFER",
     "PRIORITY_DEFECT",
     "PRIORITY_EPOCH",
@@ -106,6 +120,7 @@ __all__ = [
     "CommitSeamEvent",
     "ComponentState",
     "ComponentStateName",
+    "CultivationModel",
     "DefectEvent",
     "EpochCommitEvent",
     "EpochCompletion",
@@ -153,6 +168,7 @@ __all__ = [
     "event_priority",
     "herald_pair",
     "load_b8_shots",
+    "load_cultivation_model",
     "load_json_weight_shots",
     "load_latency_model",
     "load_zenodo_meta",

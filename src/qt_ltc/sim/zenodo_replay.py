@@ -19,6 +19,7 @@ from qt_ltc.sim.simulator import (
     simulate,
 )
 from qt_ltc.sim.types import (
+    CultivationModel,
     ScheduledStressEvent,
     SimConfig,
     SimEvent,
@@ -710,9 +711,12 @@ def replay_zenodo_slice(
     config: SimConfig | None = None,
     seed: int = 0,
     max_cycles: int | None = None,
+    cultivation_model: CultivationModel | None = None,
     base_stress_events: Sequence[ScheduledStressEvent | tuple[int, SimEvent]] = (),
 ) -> ReplaySummary:
     """Replay syndrome weight shots through qt_ltc.sim under a heavy-tail latency model."""
+    if cultivation_model is not None and not isinstance(cultivation_model, CultivationModel):
+        raise TypeError("cultivation_model must be a CultivationModel or None")
     _require_non_empty_str(dataset_name, name="dataset_name")
     _require_non_empty_str(provenance, name="provenance")
     seed_val = _require_plain_int(seed, name="seed")
@@ -720,6 +724,10 @@ def replay_zenodo_slice(
         mc_val = _require_plain_int(max_cycles, name="max_cycles")
         if mc_val < 0:
             raise ValueError(f"max_cycles must be >= 0, got {mc_val}")
+        if cultivation_model is not None and mc_val > MAX_SAFE_INT:
+            raise ValueError(
+                f"max_cycles must be in [0, {MAX_SAFE_INT}] when cultivation_model is active"
+            )
     if not shots:
         raise ValueError("shots sequence must be non-empty")
 
@@ -826,6 +834,8 @@ def replay_zenodo_slice(
             config=sim_cfg,
             stress_events=round_events,
             max_cycles=max_cycles,
+            cultivation_model=cultivation_model,
+            shot_index=shot.shot_index,
             _replay_min_cycles=len(shot.round_weights),
         )
         audit = sim_result.to_audit_log()

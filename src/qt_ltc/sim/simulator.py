@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import random
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 
@@ -27,9 +29,11 @@ from qt_ltc.sim.fence import EpochFence, validate_open_windows
 from qt_ltc.sim.fsm import transition
 from qt_ltc.sim.scheduler import SimScheduler
 from qt_ltc.sim.types import (
+    MAX_CULTIVATION_DISCARDS_PER_RUN,
     BufferTickEvent,
     CommitSeamEvent,
     ComponentState,
+    CultivationModel,
     DefectEvent,
     EpochCommitEvent,
     EpochRequestEvent,
@@ -86,6 +90,16 @@ class _ActiveOpReserve:
 class _PathPlan:
     blocks: tuple[str, ...]
     ops: tuple[MlirOp, ...]
+
+
+@dataclass(slots=True)
+class _CultivationOpState:
+    op_index: int
+    opened: bool = False
+    accepted: bool = False
+    active_wait_cyc: int = 0
+    waves_evaluated: int = 0
+    rng: random.Random | None = None
 
 
 type _QueuedAction = SimEvent | _PlannedOpStartEvent
@@ -637,6 +651,8 @@ class _SimRuntime:
         witness_verified: bool = False,
         qir_verified: bool = False,
         reserved_slot_ids: Iterable[int] = (),
+        cultivation_model: CultivationModel | None = None,
+        shot_index: int = 0,
     ) -> None:
         self.module = module
         self.config = config
@@ -723,6 +739,15 @@ class _SimRuntime:
         self.total_cycles = 0
         self.truncated = False
         self.horizon_cap_exceeded: dict[str, JsonValue] | None = None
+        self.cultivation_model: CultivationModel | None = cultivation_model
+        self.shot_index: int = shot_index
+        self.schedule_shift_cyc: int = 0
+        self.cultivation_ready_remaining: int = (
+            cultivation_model.initial_ready_states if cultivation_model is not None else 0
+        )
+        self.cultivation_next_slot_id: int = 0
+        self.cultivation_discards_emitted: int = 0
+        self._cultivation_state: _CultivationOpState | None = None
 
     def _compute_shared_eps_suffix(self) -> float:
         n_ops = len(self.planned)
@@ -1253,6 +1278,8 @@ class _SimRuntime:
     def _has_outstanding_work(self) -> bool:
         if self.module_aborted:
             return False
+        if self._cultivation_state is not None:
+            return True
         for cid, state in self.components.items():
             if state.state == "ABORTED":
                 continue
@@ -1434,11 +1461,170 @@ class _SimRuntime:
             return
         self._execute_op_start(cycle, op)
 
+    def _evaluate_cultivation_wave(
+        self,
+        cycle: int,
+        op: _PlannedOp,
+        gate: _CultivationOpState,
+        *,
+        wave_idx: int,
+    ) -> bool:
+        model = self.cultivation_model
+        assert model is not None
+        k = model.parallel_factories
+        if self.cultivation_discards_emitted + k > MAX_CULTIVATION_DISCARDS_PER_RUN:
+            raise ValueError("Cultivation discard count exceeds MAX_CULTIVATION_DISCARDS_PER_RUN")
+        gate.waves_evaluated += 1
+        selected_factory: int | None = None
+        if model.p_accept == 1.0:
+            selected_factory = 0
+        else:
+            if gate.rng is None:
+                seed_payload = (
+                    f"qt-ltc:cultivation:v1:{self.config.seed}:{self.shot_index}:{op.op_index}"
+                ).encode("ascii")
+                seed_int = int.from_bytes(hashlib.sha256(seed_payload).digest()[:8], "big")
+                gate.rng = random.Random(seed_int)
+            for f_idx in range(k):
+                if gate.rng.random() < model.p_accept and selected_factory is None:
+                    selected_factory = f_idx
+        for f_idx in range(k):
+            if f_idx == selected_factory:
+                continue
+            slot_id = self.cultivation_next_slot_id
+            self.cultivation_next_slot_id += 1
+            self.cultivation_discards_emitted += 1
+            self._apply_component_event(
+                cycle,
+                Tier1DiscardEvent(
+                    cycle=cycle,
+                    component_id=op.component_id,
+                    slot_id=slot_id,
+                    phase="ISOLATED",
+                ),
+            )
+        if selected_factory is None:
+            return False
+        self.effects.append(
+            SimEffectRecord(
+                cycle=cycle,
+                component_id=op.component_id,
+                effect=(
+                    f"CULTIVATION_ACCEPTED:op={op.op_index}:wave={wave_idx}"
+                    f":factory={selected_factory}:wait_cyc={gate.active_wait_cyc}"
+                ),
+            )
+        )
+        return True
+
+    def _trigger_cultivation_timeout(
+        self,
+        cycle: int,
+        op: _PlannedOp,
+        gate: _CultivationOpState,
+        max_wait_cyc: int,
+    ) -> None:
+        self.incidents.append(
+            Incident(
+                cycle=cycle,
+                tier=4,
+                kind="CULTIVATION_WAIT_TIMEOUT",
+                component_id=op.component_id,
+                detail=(
+                    f"op={op.op_index};active_wait_cyc={gate.active_wait_cyc};"
+                    f"max_wait_cyc={max_wait_cyc};waves={gate.waves_evaluated}"
+                ),
+                debit=0.0,
+            )
+        )
+        self._trigger_module_fatal_abort(op.component_id, cycle)
+
+    def _step_cultivation_gate(self, cycle: int, op: _PlannedOp) -> bool:
+        model = self.cultivation_model
+        assert model is not None
+        gate = self._cultivation_state
+        if gate is None:
+            gate = _CultivationOpState(op_index=op.op_index)
+            self._cultivation_state = gate
+        comp_state = self._ensure_component(op.component_id)
+        if not gate.accepted:
+            if comp_state.state in ("REROUTING", "RESETTING"):
+                return False
+            if not gate.opened:
+                gate.opened = True
+                gate.active_wait_cyc = 0
+                if self.cultivation_ready_remaining > 0:
+                    self.cultivation_ready_remaining -= 1
+                    self.effects.append(
+                        SimEffectRecord(
+                            cycle=cycle,
+                            component_id=op.component_id,
+                            effect=(
+                                f"CULTIVATION_READY_CONSUMED:op={op.op_index}"
+                                f":remaining={self.cultivation_ready_remaining}"
+                            ),
+                        )
+                    )
+                    gate.accepted = True
+                else:
+                    accepted = self._evaluate_cultivation_wave(
+                        cycle,
+                        op,
+                        gate,
+                        wave_idx=0,
+                    )
+                    if accepted:
+                        gate.accepted = True
+                    elif model.max_wait_cyc == 0:
+                        self._trigger_cultivation_timeout(cycle, op, gate, 0)
+                        return False
+                    else:
+                        return False
+            else:
+                gate.active_wait_cyc += 1
+                if model.max_wait_cyc is not None and gate.active_wait_cyc >= model.max_wait_cyc:
+                    self._trigger_cultivation_timeout(cycle, op, gate, model.max_wait_cyc)
+                    return False
+                if gate.active_wait_cyc % model.attempt_cyc == 0:
+                    wave_idx = gate.active_wait_cyc // model.attempt_cyc
+                    accepted = self._evaluate_cultivation_wave(
+                        cycle,
+                        op,
+                        gate,
+                        wave_idx=wave_idx,
+                    )
+                    if accepted:
+                        gate.accepted = True
+                    else:
+                        return False
+                else:
+                    return False
+        return comp_state.state in ("RUNNING", "DEGRADED") and not self.queues.get(op.component_id)
+
     def _schedule_cycle_cycle(self, cycle: int, op_cursor: int) -> int:
+        if self.cultivation_model is None:
+            while op_cursor < len(self.planned) and not self.module_aborted:
+                if self.planned_start_cycles[op_cursor] != cycle:
+                    break
+                self._apply_op_start(cycle, self.planned[op_cursor])
+                op_cursor += 1
+            return op_cursor
         while op_cursor < len(self.planned) and not self.module_aborted:
-            if self.planned_start_cycles[op_cursor] != cycle:
+            if self.planned_start_cycles[op_cursor] + self.schedule_shift_cyc != cycle:
                 break
-            self._apply_op_start(cycle, self.planned[op_cursor])
+            op = self.planned[op_cursor]
+            if op.op_name == "ltc.t_inject":
+                dispatched = self._step_cultivation_gate(cycle, op)
+                if self._is_aborted():
+                    break
+                if not dispatched:
+                    self.schedule_shift_cyc += 1
+                    break
+                self._cultivation_state = None
+                self._apply_op_start(cycle, op)
+                op_cursor += 1
+                continue
+            self._apply_op_start(cycle, op)
             op_cursor += 1
         return op_cursor
 
@@ -1523,9 +1709,19 @@ class _SimRuntime:
             1,
         )
         default_limit = base_span + self.planned_end_cycle + epoch_margin + merge_margin + 1024
+        if max_cycles is None and self.cultivation_model is not None:
+            if self.cultivation_model.max_wait_cyc is not None:
+                n_t_inject_ops = sum(1 for op in self.planned if op.op_name == "ltc.t_inject")
+                default_limit += n_t_inject_ops * self.cultivation_model.max_wait_cyc
+            if default_limit > MAX_SAFE_INT:
+                raise ValueError("Computed simulation horizon exceeds MAX_SAFE_INT")
         limit = default_limit if max_cycles is None else max_cycles
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("max_cycles must be a non-negative integer or None")
+        if max_cycles is not None and self.cultivation_model is not None and limit > MAX_SAFE_INT:
+            raise ValueError(
+                f"max_cycles must be in [0, {MAX_SAFE_INT}] when cultivation_model is active"
+            )
         replay_floor = min_replay_cycles if min_replay_cycles is not None else 0
         op_cursor = 0
         cycle = 0
@@ -1760,13 +1956,27 @@ def simulate(
     stress_events: Iterable[ScheduledStressEvent | tuple[int, SimEvent]] = (),
     config: SimConfig = _DEFAULT_SIM_CONFIG,
     max_cycles: int | None = None,
+    cultivation_model: CultivationModel | None = None,
+    shot_index: int = 0,
     _replay_min_cycles: int | None = None,
 ) -> SimulationResult:
     """Run the Milestone 5a discrete-event runtime supervisor core."""
-    if max_cycles is not None and (
-        isinstance(max_cycles, bool) or not isinstance(max_cycles, int) or max_cycles < 0
+    if cultivation_model is not None and not isinstance(cultivation_model, CultivationModel):
+        raise TypeError("cultivation_model must be a CultivationModel or None")
+    if (
+        isinstance(shot_index, bool)
+        or not isinstance(shot_index, int)
+        or shot_index < 0
+        or shot_index > MAX_SAFE_INT
     ):
-        raise ValueError("max_cycles must be a non-negative integer or None")
+        raise ValueError(f"shot_index must be a plain integer in [0, {MAX_SAFE_INT}]")
+    if max_cycles is not None:
+        if isinstance(max_cycles, bool) or not isinstance(max_cycles, int) or max_cycles < 0:
+            raise ValueError("max_cycles must be a non-negative integer or None")
+        if cultivation_model is not None and max_cycles > MAX_SAFE_INT:
+            raise ValueError(
+                f"max_cycles must be in [0, {MAX_SAFE_INT}] when cultivation_model is active"
+            )
     witness_text, witness_map = _witness_mapping(witness_json)
     if require_witness and witness_text is None:
         raise LtcError.create(
@@ -1815,6 +2025,8 @@ def simulate(
             and verification.computed_qir_hash is not None
         ),
         reserved_slot_ids=reserved_slot_ids,
+        cultivation_model=cultivation_model,
+        shot_index=shot_index,
     )
     runtime.run(stress, max_cycles, min_replay_cycles=_replay_min_cycles)
     result = runtime.build_result(witness_map)
