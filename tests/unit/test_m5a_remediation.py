@@ -912,8 +912,9 @@ def test_m5a_f10_docs_and_roadmap_reconciled() -> None:
     roadmap = (REPO_ROOT / "docs" / "ROADMAP.md").read_text(encoding="utf-8")
 
     assert (
-        "**`v0.2.1` baseline (Milestones M0\u2013M5 + `ADR-016`\u2013`ADR-020` + Track 1 Willow latency study).**"
-        in readme
+        "**`v0.3.0` baseline (Milestones M0\u2013M5 + `ADR-016`\u2013`ADR-022` + "
+        "Track 1 Willow latency study + Track 2A cultivation stress model + "
+        "Track 2B OpenQASM 3.0 frontend).**" in readme
     )
     assert "zenodo_replay.py" in readme
     assert "### `qt-ltc sim`" in readme

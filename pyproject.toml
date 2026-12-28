@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qt-ltc"
-version = "0.2.1"
+version = "0.3.0"
 description = "Logical Timing Contract (ltc v1.0) verifier, canonicalizers, Stim defect-envelope analyser, and admission gate."
 readme = "README.md"
 license = { text = "Apache-2.0" }

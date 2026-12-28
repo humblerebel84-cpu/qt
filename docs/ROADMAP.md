@@ -1,8 +1,8 @@
-# Roadmap (`qt-ltc` v0.2.1 / v1.0)
+# Roadmap (`qt-ltc` v0.3.0 / v1.0)
 
 Work strictly in milestone order. A milestone is **DONE** only when every listed exit criterion passes via automated tests on Windows.
 
-**Current baseline:** `v0.2.1` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-020` and Track 1 Willow latency study; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`).
+**Current baseline:** `v0.3.0` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-022`, Track 1 Willow latency study, Track 2A cultivation stress model, and Track 2B constrained OpenQASM 3.0 frontend; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`). Next: Track 2A empirical cultivation sweep and Track 3 `ltc` v2.0 design-only RFC.
 
 ---
 
