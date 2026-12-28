@@ -924,6 +924,8 @@ def test_m5a_f10_docs_and_roadmap_reconciled() -> None:
     assert "[M5c]" in arch
     assert "[M5d]" in arch
     assert "`F_0 > 1.0`" in arch
+    assert "# Roadmap (`qt-ltc` v0.3.0 / v1.0)" in roadmap
+    assert "**Current baseline:** `v0.3.0`" in roadmap
     assert "[x] (**M5a**)" in roadmap
     assert "[x] (**M5b**)" in roadmap
     assert "[x] (**M5c**)" in roadmap
