@@ -58,7 +58,14 @@ def _load_json(path: Path) -> Any:
 
 
 def test_frontend_architecture_pure_stdlib_and_zero_regex_in_qasm2() -> None:
-    expected_files = {"__init__.py", "loaders.py", "lowering.py", "qasm2.py", "types.py"}
+    expected_files = {
+        "__init__.py",
+        "loaders.py",
+        "lowering.py",
+        "qasm2.py",
+        "qasm3.py",
+        "types.py",
+    }
     py_files = sorted(FRONTEND_DIR.glob("*.py"))
     assert {p.name for p in py_files} == expected_files
 
@@ -77,11 +84,17 @@ def test_frontend_architecture_pure_stdlib_and_zero_regex_in_qasm2() -> None:
                 and node.value.value is Ellipsis
             ):
                 raise AssertionError(f"ellipsis stub in {py_file.name}")
+            if isinstance(node, ast.Name):
+                assert node.id != "NotImplementedError", f"NotImplementedError in {py_file.name}"
+            if isinstance(node, ast.Attribute):
+                assert node.attr != "NotImplementedError", (
+                    f"NotImplementedError attribute in {py_file.name}"
+                )
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".", 1)[0]
-                    if py_file.name == "qasm2.py":
-                        assert top != "re", "qasm2.py must not import regex module 're'"
+                    if py_file.name in ("qasm2.py", "qasm3.py"):
+                        assert top != "re", f"{py_file.name} must not import regex module 're'"
                     assert top not in forbidden_external, f"{py_file.name} imports {alias.name}"
                     if top == "qt_ltc":
                         assert not alias.name.startswith("qt_ltc.sim"), (
@@ -93,8 +106,8 @@ def test_frontend_architecture_pure_stdlib_and_zero_regex_in_qasm2() -> None:
                         )
             elif isinstance(node, ast.ImportFrom) and node.module is not None:
                 top = node.module.split(".", 1)[0]
-                if py_file.name == "qasm2.py":
-                    assert top != "re", "qasm2.py must not import from regex module 're'"
+                if py_file.name in ("qasm2.py", "qasm3.py"):
+                    assert top != "re", f"{py_file.name} must not import from regex module 're'"
                 assert top not in forbidden_external, f"{py_file.name} imports {node.module}"
                 if top == "qt_ltc":
                     assert not node.module.startswith("qt_ltc.sim"), (

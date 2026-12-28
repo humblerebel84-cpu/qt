@@ -466,7 +466,7 @@ def _build_parser() -> _SafeArgumentParser:
 
     compile_cmd = sub.add_parser(
         "compile",
-        help="Lower pbc_circuit_v1 JSON or constrained OpenQASM 2 with hardware_map_v1 to raw LTC MLIR.",
+        help="Lower pbc_circuit_v1 JSON or constrained OpenQASM 2/3.0 with hardware_map_v1 to raw LTC MLIR.",
     )
     compile_src = compile_cmd.add_mutually_exclusive_group(required=True)
     compile_src.add_argument(
@@ -480,6 +480,12 @@ def _build_parser() -> _SafeArgumentParser:
         type=Path,
         default=None,
         help="Path to constrained OpenQASM 2 Clifford+T source file",
+    )
+    compile_src.add_argument(
+        "--qasm3",
+        type=Path,
+        default=None,
+        help="Path to constrained OpenQASM 3.0 Clifford+T source file",
     )
     compile_cmd.add_argument(
         "--hw-map",
@@ -1868,10 +1874,13 @@ def _run_compile(args: argparse.Namespace) -> int:
         compile_qasm2_to_ltc,
         load_hardware_map_file,
         load_pbc_circuit_file,
+        load_qasm3_file,
+        lower_qasm3_to_pbc,
     )
 
     pbc_path: Path | None = args.pbc
     qasm_path: Path | None = args.qasm
+    qasm3_path: Path | None = args.qasm3
     hw_map_path: Path = args.hw_map
     out_dir: Path = args.out_dir
     as_json: bool = args.as_json
@@ -1880,6 +1889,7 @@ def _run_compile(args: argparse.Namespace) -> int:
         for label, path in (
             ("--pbc", pbc_path),
             ("--qasm", qasm_path),
+            ("--qasm3", qasm3_path),
             ("--hw-map", hw_map_path),
         ):
             if path is not None and not path.is_file():
@@ -1895,11 +1905,24 @@ def _run_compile(args: argparse.Namespace) -> int:
             pbc_circuit = load_pbc_circuit_file(pbc_path)
             artifacts = compile_pbc_to_ltc(pbc_circuit, hw_map)
             stem = pbc_circuit.circuit_name
-        else:
-            assert qasm_path is not None
+        elif qasm_path is not None:
             qasm_text = _read_text_safe(qasm_path, "--qasm")
             stem = qasm_path.stem
             artifacts = compile_qasm2_to_ltc(qasm_text, hw_map, circuit_name=stem)
+        else:
+            assert qasm3_path is not None
+            stem = qasm3_path.stem
+            qasm3_program = load_qasm3_file(qasm3_path)
+            qasm3_circuit, _ = lower_qasm3_to_pbc(
+                qasm3_program,
+                circuit_name=stem,
+                num_components=hw_map.num_components,
+            )
+            artifacts = compile_pbc_to_ltc(
+                qasm3_circuit,
+                hw_map,
+                manifest_source_provenance="qasm3_lowered",
+            )
     except LtcError as exc:
         return _emit_io_error(exc, as_json=as_json)
     except FrontendError as exc:
