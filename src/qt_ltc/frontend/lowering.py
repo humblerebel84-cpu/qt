@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import cast
+from typing import Literal, cast
 
 from qt_ltc.core.jcs_hash import JsonValue, sha256_bytes
 from qt_ltc.core.mlir_parser import parse_mlir
@@ -22,6 +22,7 @@ from qt_ltc.core.model import (
 )
 from qt_ltc.frontend.loaders import parse_pbc_circuit_mapping
 from qt_ltc.frontend.qasm2 import _pbc_to_json_dict, lower_qasm2_to_pbc, parse_qasm2
+from qt_ltc.frontend.qasm3 import lower_qasm3_to_pbc, parse_qasm3
 from qt_ltc.frontend.types import (
     CompileArtifacts,
     FrontendError,
@@ -60,9 +61,25 @@ def _common_op_attrs(
     return attrs
 
 
-def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtifacts:
+def compile_pbc_to_ltc(
+    circuit: PbcCircuit,
+    hw_map: HardwareMap,
+    *,
+    manifest_source_provenance: Literal["qasm3_lowered"] | None = None,
+) -> CompileArtifacts:
     """Lower a validated PbcCircuit + HardwareMap into canonical raw LTC MLIR & stress trace."""
+    if manifest_source_provenance is not None and manifest_source_provenance != "qasm3_lowered":
+        raise FrontendError(
+            "FRONTEND_VALIDATION_ERROR",
+            (
+                "manifest_source_provenance must be 'qasm3_lowered' or None, "
+                f"got {manifest_source_provenance!r}"
+            ),
+            location="manifest_source_provenance",
+        )
     pbc_dict = _pbc_to_json_dict(circuit)
+    if manifest_source_provenance == "qasm3_lowered":
+        pbc_dict.pop("source_provenance", None)
     circuit = parse_pbc_circuit_mapping(cast(Mapping[str, object], pbc_dict))
     if hw_map.seam_d != hw_map.target_distance:
         raise FrontendError(
@@ -412,6 +429,8 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
         )
 
     pbc_dict = _pbc_to_json_dict(circuit)
+    if manifest_source_provenance == "qasm3_lowered":
+        pbc_dict.pop("source_provenance", None)
     pbc_json_text = _canonical_json_text(pbc_dict)
     stress_trace_json_text = _canonical_json_text(stress_trace_dict)
     catalog_json_text = _canonical_json_text(hw_map.raw_catalog)
@@ -419,11 +438,16 @@ def compile_pbc_to_ltc(circuit: PbcCircuit, hw_map: HardwareMap) -> CompileArtif
     policy_json_text = _canonical_json_text(hw_map.raw_policy)
     stall_json_text = _canonical_json_text(hw_map.raw_stall_model)
 
+    effective_source_provenance = (
+        manifest_source_provenance
+        if manifest_source_provenance is not None
+        else circuit.source_provenance
+    )
     manifest_dict: dict[str, JsonValue] = {
         "schema_version": "compile_manifest_v1",
         "circuit_name": circuit.circuit_name,
         "provenance": hw_map.provenance,
-        "source_provenance": circuit.source_provenance,
+        "source_provenance": effective_source_provenance,
         "target_distance": hw_map.target_distance,
         "default_seam_d": hw_map.seam_d,
         "effective_seam_ds": sorted(used_seam_ds),
@@ -470,7 +494,30 @@ def compile_qasm2_to_ltc(
     return compile_pbc_to_ltc(circuit, hw_map)
 
 
+def compile_qasm3_to_ltc(
+    qasm_text: str,
+    hw_map: HardwareMap,
+    *,
+    circuit_name: str,
+    default_max_sink_cyc: int = 9,
+) -> CompileArtifacts:
+    """Parse OpenQASM 3 text, lower to pbc_circuit_v1, and compile to canonical LTC MLIR."""
+    prog = parse_qasm3(qasm_text)
+    circuit, _ = lower_qasm3_to_pbc(
+        prog,
+        circuit_name=circuit_name,
+        num_components=hw_map.num_components,
+        default_max_sink_cyc=default_max_sink_cyc,
+    )
+    return compile_pbc_to_ltc(
+        circuit,
+        hw_map,
+        manifest_source_provenance="qasm3_lowered",
+    )
+
+
 __all__ = [
     "compile_pbc_to_ltc",
     "compile_qasm2_to_ltc",
+    "compile_qasm3_to_ltc",
 ]

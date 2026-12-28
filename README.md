@@ -97,13 +97,19 @@ qt-ltc verify \
 
 ### `qt-ltc compile`
 
-Compile a constrained OpenQASM 2 Clifford+T program or `pbc_circuit_v1` JSON plus a `hardware_map_v1` config into unstamped raw `ltc` MLIR, paired `ltc_stress_trace_v1` JSON, and admission inputs (using hand-authored synthetic costs in `hw_map_synthetic_d7.json`):
+Compile a constrained OpenQASM 2 (`--qasm`), constrained OpenQASM 3.0 (`--qasm3`, `ADR-022`), or `pbc_circuit_v1` JSON (`--pbc`) program plus a `hardware_map_v1` config into unstamped raw `ltc` MLIR, paired `ltc_stress_trace_v1` JSON, and admission inputs (using hand-authored synthetic costs in `hw_map_synthetic_d7.json`; `--qasm3` omits optional `source_provenance` in `.pbc.json` while recording `"qasm3_lowered"` in `compile_manifest_v1` and `--json` stdout):
 
 ```bash
 qt-ltc compile \
   --qasm tests/fixtures/step3_benchmarks/qft_3q.qasm \
   --hw-map tests/fixtures/step3_benchmarks/hw_map_synthetic_d7.json \
   --out-dir out/compiled \
+  --json
+
+qt-ltc compile \
+  --qasm3 path/to/circuit.qasm3 \
+  --hw-map tests/fixtures/step3_benchmarks/hw_map_synthetic_d7.json \
+  --out-dir out/compiled_qasm3 \
   --json
 ```
 
