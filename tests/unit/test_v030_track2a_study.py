@@ -50,7 +50,7 @@ def _create_temp_d7_willow_tree(
     root: Path,
     mod: Any,
     *,
-    dataset_name: str = "real_willow_d7_x_r30",
+    dataset_name: str = "willow_105Q_d7_X_r30",
     source_doi: str | None = None,
     manifest_doi: str | None = None,
     code_distance: int = 7,
