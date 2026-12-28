@@ -1,8 +1,8 @@
-# Roadmap (`qt-ltc` v0.2.1 / v1.0)
+# Roadmap (`qt-ltc` v0.3.0 / v1.0)
 
 Work strictly in milestone order. A milestone is **DONE** only when every listed exit criterion passes via automated tests on Windows.
 
-**Current baseline:** `v0.2.1` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-020` and Track 1 Willow latency study; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`).
+**Current baseline:** `v0.3.0` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-022`, Track 1 Willow latency study, Track 2A cultivation stress model, and Track 2B constrained OpenQASM 3.0 frontend; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`). Next: Track 2A empirical cultivation sweep and Track 3 `ltc` v2.0 design-only RFC.
 
 ---
 
@@ -154,7 +154,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 ## Known Limits & Deferred to `v1.1` / `v2.0` (With `qSink`)
 
 - Sequential single-stream runtime schedule under a module-global budget; parallel/partitioned per-component budgets deferred to `ltc` v2.0.
-- Constrained OpenQASM 2 subset (no `measure`, `barrier`, parametric gates, or multi-bit/inverted `if`).
+- Constrained OpenQASM 2/3.0 frontends (`measure`, `reset`, `barrier`, parametric gates, `else`, multi-bit/inverted `if`, and multi-block CFG remain deferred to `ltc` v2.0).
 - Direct Python callers passing `>4,300`-digit integers to `validate_hardware_map_schema()` may hit Python's `str()` digit-conversion limit in `src/qt_ltc/verifier/engine.py:278-283`; JSON and CLI paths reject them earlier as `FRONTEND_SCHEMA_ERROR`.
 - External Willow validation data (`10.5281/zenodo.13273331`) stays strictly outside git (`<EXTERNAL_WILLOW_DIR>`); reproduced locally via `scripts/run_track1_latency_study.py` against `scripts/willow_external_manifest.json`.
 - Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation (coupled with `qSink` multi-block code sinking).
@@ -165,5 +165,5 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 
 - Analytical correlated aging-pool queueing bound (G1 + G4) — isolated behind `mode = "correlated_queue_plugin"`.
 - Native C++ out-of-tree MLIR dialect build (WSL2/Linux) and Rust core rewrite.
-- Ingestion adapters for Qiskit, Cirq, OpenQASM 3, and commercial QECi wire framing.
+- Full general-purpose ingestion adapters for Qiskit, Cirq, OpenQASM 3 (beyond the constrained `ADR-022` subset), and commercial QECi wire framing.
 - On-prem Slurm HRES / QRMI SPANK pre-flight admission plugin.

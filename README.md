@@ -4,9 +4,9 @@ A machine-checkable Logical Timing Contract (`ltc` v1.0) verifier, canonicalizer
 
 ## Status
 
-**`v0.2.1` baseline (Milestones M0–M5 + `ADR-016`–`ADR-020` + Track 1 Willow latency study).** Lint, formatting, strict typing, unit/conformance/property tests, determinism/V10 checks, and packaged wheel smoke checks are enforced in CI on Linux and Windows.
+**`v0.3.0` baseline (Milestones M0–M5 + `ADR-016`–`ADR-022` + Track 1 Willow latency study + Track 2A cultivation stress model + Track 2B OpenQASM 3.0 frontend).** Lint, formatting, strict typing, unit/conformance/property tests, determinism/V10 checks, and packaged wheel smoke checks are enforced in CI on Linux and Windows.
 
-Implemented through `v0.2.1`:
+Implemented through `v0.3.0`:
 - `ltc v1.0` MLIR verification (`V1`–`V10c` invariants) and default-deny `qir_ltc_projection_jcs_v1` QIR projection across **8** Draft 2020-12 JSON schemas (`profile_fingerprint`, `template_lut`, `witness_bundle`, `qir_projection`, `sim_audit_log`, `sim_stress_trace`, `pbc_circuit`, and `hardware_map`)
 - Deterministic MLIR canonicalization and dual-hash cryptographic witnessing (`verified_ir_hash`, `verified_qir_hash`, `witness_hash`)
 - LLVM QIR lowering and bitcode round-trip via `llvmlite`, plus the standalone `qir-canonical` CLI for `.ll`/`.bc` canonical JCS projection and `verified_qir_hash` auditing
@@ -16,6 +16,8 @@ Implemented through `v0.2.1`:
 - Discrete-event runtime supervisor simulator (`src/qt_ltc/sim/`, 8 modules with **no direct third-party imports**; transitive dependency on `jsonschema`/`referencing` via `qt_ltc.verifier.engine`): 4-tier escalation, physical-cycle epoch write fence, monotonic `D_buf` shrink, async `direct -> distill -> discard` pool, Hypothesis property & cross-`PYTHONHASHSEED` determinism suites, Milestone 5c `.b8`/JSONL replay adapter (`src/qt_ltc/sim/zenodo_replay.py`) + `HeavyTailLatencyModel` (`qt-ltc sim`), `ADR-017` dynamic drain horizon and live-component idle-window semantics, and `ADR-018` module-global shared runtime budget, program-wide `shared_eps_suffix` frontier, single physical-cycle `active_patches` debit, and module-fatal Tier-4 abort
 - Phase B stress-trace transport and multi-component fixtures (`ADR-019`): `schemas/sim_stress_trace.schema.json` (`ltc_stress_trace_v1`), `qt-ltc sim --stress-events`, and multi-component 5-op `prefill` fixtures (`tests/fixtures/step2_multicomp/`)
 - Pure-stdlib non-regex compiler frontend and CLI (`ADR-020`, `src/qt_ltc/frontend/`): `pbc_circuit_v1` and `hardware_map_v1` schemas/validators, constrained OpenQASM 2 Clifford+T parser, direct-API semantic validation, and `qt-ltc compile` emitting unstamped raw LTC MLIR and paired `ltc_stress_trace_v1` traces for unrolled synthetic benchmarks (`qft_3q`, `adder_4q`, `ising_3q`, `pbc_five_op`)
+- Magic-state cultivation post-selection & retry stress model (`ADR-021`, Track 2A): opt-in pure-stdlib `CultivationModel` and `qt-ltc sim --cultivation-model` gating `ltc.t_inject` launches with parallel-factory `Tier1DiscardEvent` rotation accounting, single-debit hazard conservation, module-fatal `CULTIVATION_WAIT_TIMEOUT` aborts, and zero changes to all 8 frozen schemas
+- Constrained OpenQASM 3.0 frontend (`ADR-022`, Track 2B, `src/qt_ltc/frontend/qasm3.py`): pure-stdlib, regex-free parser and `qt-ltc compile --qasm3` dispatch (keeping `--qasm` strictly OpenQASM 2.0) supporting scalar/array `qubit`/`bit`, `stdgates.inc`, block comments, and single-level `if (...) { ... }` blocks with Option `1A` provenance (omitting optional `source_provenance` in `.pbc.json` while recording `"qasm3_lowered"` in `compile_manifest_v1` and `--json` stdout) and a 6-file AST-isolated frontend boundary
 
 Benchmark provenance and external datasets:
 - Checked-in `tests/fixtures/sim/willow_schema_sample.*` and Step 3 benchmarks (`qft_3q`, `adder_4q`, `ising_3q`, `pbc_five_op`) are **synthetic** (hand-authored costs on Step 3 benchmarks; `SI1000` circuit noise is tied specifically to `qt-ltc synth-lut`).
@@ -23,7 +25,7 @@ Benchmark provenance and external datasets:
 
 Known limits and deferred items (`v1.1+` / `v2.0`):
 - Runtime schedule executes as a sequential single-stream program under a module-global budget (`ADR-018`); parallel/partitioned per-component budgets (`eps_max[c]`, `active_patches[c]`) are deferred to a future `ltc` v2.0.
-- The OpenQASM 2 frontend targets a constrained acyclic Clifford+T subset (no `measure`, `barrier`, parametric gates, or multi-bit/inverted `if`).
+- The OpenQASM 2/3.0 frontends target constrained acyclic Clifford+T subsets (`measure`, `reset`, `barrier`, parametric gates, `else`, multi-bit/inverted `if`, and multi-block CFG remain deferred to `ltc` v2.0).
 - Direct Python callers passing `>4,300`-digit integers to `validate_hardware_map_schema()` may hit Python's `str()` digit-conversion limit when formatting the diagnostic message (`src/qt_ltc/verifier/engine.py:278-283`); JSON and CLI paths reject `>4,300`-digit integers earlier as `FRONTEND_SCHEMA_ERROR`.
 - Runtime `refill` seam semantics, `DEGRADED` watermark thresholds, cyclic CFG support, and `FTQC` MLIR dialect / qLDPC code-family extensions (see [FIELD_SURVEY_2026.md](docs/FIELD_SURVEY_2026.md) and [ROADMAP.md](docs/ROADMAP.md)).
 
