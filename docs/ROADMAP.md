@@ -2,7 +2,7 @@
 
 Work strictly in milestone order. A milestone is **DONE** only when every listed exit criterion passes via automated tests on Windows.
 
-**Current baseline:** `v0.3.0` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-022`, Track 1 Willow latency study, Track 2A cultivation stress model, and Track 2B constrained OpenQASM 3.0 frontend; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`). Completed post-`v0.3.0`: Track 2A empirical cultivation sweep ([TRACK2A_CULTIVATION_STUDY.md](TRACK2A_CULTIVATION_STUDY.md)). Active: Track 3 `ltc` v2.0 design-only RFC ([RFC_LTC_V2.md](RFC_LTC_V2.md), Draft — Complete §1–§6 pending final read-only audit).
+**Current baseline:** `v0.3.0` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-022`, Track 1 Willow latency study, Track 2A cultivation stress model, and Track 2B constrained OpenQASM 3.0 frontend; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`). Completed post-`v0.3.0`: Track 2A empirical cultivation sweep ([TRACK2A_CULTIVATION_STUDY.md](TRACK2A_CULTIVATION_STUDY.md)), Track 3 `ltc` v2.0 design-only RFC ([RFC_LTC_V2.md](RFC_LTC_V2.md), merged on `main` `3aedf3d`, PR `#24`), and Track 2C cross-modality stress study ([TRACK2C_CROSS_MODALITY_STUDY.md](TRACK2C_CROSS_MODALITY_STUDY.md)).
 
 ---
 
@@ -154,7 +154,7 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 
 ## Track 3 (`ltc` v2.0 Design-Only RFC)
 
-- [ ] **Draft — Complete §1–§6 pending final read-only audit ([RFC_LTC_V2.md](RFC_LTC_V2.md)):** Side-by-side design specification cut from `main` (`80cf130`, `v0.3.0` baseline + Track 1 + Track 2A) under six locked decisions (`D1`–`D6`): opt-in versioned v2.0 specs/schemas with frozen v1.0 baseline (`D1`), partitioned `eps_max[c]`/`active_patches[c]` + schema-defined per-component watermark policy + strictly module-fatal Tier-4 abort (`D2`), first-class `ltc.measure`/`ltc.reset`/`ltc.barrier` + multi-block `cf.cond_br` + `pbc_circuit_v2` (`D3`), `sim_audit_log_v2` cultivation observability + optional bounded bank guardrail (`D4`), F8 hazard upgrades + optional `study_report_v2` schema (`D5`), and explicit non-goals/qLDPC boundary (`D6`). Optional next empirical gate on frozen `v0.3.0`: Track 2C cross-modality stress study prior to slicing v2.0 implementation or external publication.
+- [x] **Merged (`main` `3aedf3d`, PR `#24`, [RFC_LTC_V2.md](RFC_LTC_V2.md)):** Side-by-side design specification (`§1`–`§6`) passed final read-only audit and merged on `main` under six locked decisions (`D1`–`D6`): opt-in versioned v2.0 specs/schemas with frozen v1.0 baseline (`D1`), partitioned `eps_max[c]`/`active_patches[c]` + schema-defined per-component watermark policy + strictly module-fatal Tier-4 abort (`D2`), first-class `ltc.measure`/`ltc.reset`/`ltc.barrier` + multi-block `cf.cond_br` + `pbc_circuit_v2` (`D3`), `sim_audit_log_v2` cultivation observability + optional bounded bank guardrail (`D4`), F8 hazard upgrades + optional `study_report_v2` schema (`D5`), and explicit non-goals/qLDPC boundary (`D6`). Track 2C empirical Go/No-Go gate completed cleanly (`total_fail_count = 0`, `total_fail_horizon_cap_count = 0`).
 
 ## Known Limits & Deferred to `v1.1` / `v2.0` (With `qSink`)
 
@@ -163,6 +163,10 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 - Direct Python callers passing `>4,300`-digit integers to `validate_hardware_map_schema()` may hit Python's `str()` digit-conversion limit in `src/qt_ltc/verifier/engine.py:278-283`; JSON and CLI paths reject them earlier as `FRONTEND_SCHEMA_ERROR`.
 - External Willow validation data (`10.5281/zenodo.13273331`) stays strictly outside git (`<EXTERNAL_WILLOW_DIR>`); reproduced locally via `scripts/run_track1_latency_study.py` against `scripts/willow_external_manifest.json`.
 - Hazard-model upgrade (`F8` scheduled design item): explicit `K_merges` in MLIR module attributes, CFG-aware prefill TTL accumulation, and dominance-aware `V6` suffix propagation (coupled with `qSink` multi-block code sinking).
+
+## Track 2C (`v0.3.0`) — Cross-Modality Stress Study
+
+- [x] **Completed (`scripts/run_track2c_cross_modality_study.py`, `tests/unit/test_v030_track2c_study.py` — 7 tests, [TRACK2C_CROSS_MODALITY_STUDY.md](TRACK2C_CROSS_MODALITY_STUDY.md)):** Executed at commit `d2490f7` (`main` `3aedf3d`, `v0.3.0` baseline `9fc1943`, `qt_ltc_version = "0.3.0"`, `pyproject_version = "0.3.0"`, `seed = 42`, `shots_per_cell = 1000`): `58` CI-self-contained core cells (Part A `24` trapped-ion high-keep cultivation, Part B `22` modular high-error seams, Part C `12` two-stage lognormal vs. Pareto) + `6` optional checksum-verified Google Willow `d=7` contrast cells (`10.5281/zenodo.13273331`, `manifest_sha256 = sha256:76ad5cfb80de354f6b4eb9aa527a332769c83d132c12ffd9037811105edf428e`) + `120` static `V5` seam-error admission rows (`83` admitted, `37` rejected), `total_fail_count = 0`, `total_fail_horizon_cap_count = 0`, `abort_other_count = 0`. Core totals: `51,654` pass / `6,346` aborted (`4,171` HR, `2,175` TO); Willow totals: `5,328` pass / `672` aborted (`672` HR). Go verdict for `ltc` v2.0 `D1`–`D6` with zero RFC revisions required before Slice 1 ADR.
 
 ---
 
