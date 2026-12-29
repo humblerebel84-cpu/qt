@@ -2,7 +2,7 @@
 
 Work strictly in milestone order. A milestone is **DONE** only when every listed exit criterion passes via automated tests on Windows.
 
-**Current baseline:** `v0.3.0` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-022`, Track 1 Willow latency study, Track 2A cultivation stress model, and Track 2B constrained OpenQASM 3.0 frontend; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`). Next: Track 2A empirical cultivation sweep and Track 3 `ltc` v2.0 design-only RFC.
+**Current baseline:** `v0.3.0` (Milestones M0–M5 complete, plus `ADR-016`–`ADR-022`, Track 1 Willow latency study, Track 2A cultivation stress model, and Track 2B constrained OpenQASM 3.0 frontend; **8** Draft 2020-12 JSON schemas: 6 pre-Step-3 + `pbc_circuit` + `hardware_map`). Completed post-`v0.3.0`: Track 2A empirical cultivation sweep ([TRACK2A_CULTIVATION_STUDY.md](TRACK2A_CULTIVATION_STUDY.md)). Active: Track 3 `ltc` v2.0 design-only RFC ([RFC_LTC_V2.md](RFC_LTC_V2.md), Draft — Complete §1–§6 pending final read-only audit).
 
 ---
 
@@ -151,6 +151,10 @@ Work strictly in milestone order. A milestone is **DONE** only when every listed
 ## Track 2B (`v0.3.0`, `ADR-022`) — Constrained OpenQASM 3.0 Frontend
 
 - [x] **Accepted / Implemented (`tests/unit/test_v030_adr022_qasm3.py`, 143 tests):** [ADR-022](DECISIONS.md) implements the `1A + 2A + 3A` constrained acyclic OpenQASM 3.0 frontend: zero changes to all 8 frozen schemas (Option `1A`, omitting optional `source_provenance` in QASM 3 `.pbc.json` while recording `"qasm3_lowered"` in `compile_manifest_v1` and CLI `--json` output via narrowed `compile_pbc_to_ltc(..., manifest_source_provenance: Literal["qasm3_lowered"] | None = None)`), explicit `--qasm3 <path>` in `qt-ltc compile` using bounded `load_qasm3_file()` (cap-before-decode) and keeping `--qasm` strictly OpenQASM 2.0 (Option `2A`), and dedicated pure-stdlib, regex-free `src/qt_ltc/frontend/qasm3.py` expanding the AST-isolated frontend lock from 5 to 6 files (Option `3A`, with `NotImplementedError` AST check added). Explicit public API/AST contracts, direct-API `_validate_qasm3_program()` revalidation, exhaustive fail-closed construct/error-code mappings (including `= measure` and non-allowlisted gates), normative byte/token/statement/register/depth caps, single-level `if { ... }` `EpochBarrier` rules, and scoped QASM 2/3 parity precede Track 3 (`ltc` v2.0 RFC).
+
+## Track 3 (`ltc` v2.0 Design-Only RFC)
+
+- [ ] **Draft — Complete §1–§6 pending final read-only audit ([RFC_LTC_V2.md](RFC_LTC_V2.md)):** Side-by-side design specification cut from `main` (`80cf130`, `v0.3.0` baseline + Track 1 + Track 2A) under six locked decisions (`D1`–`D6`): opt-in versioned v2.0 specs/schemas with frozen v1.0 baseline (`D1`), partitioned `eps_max[c]`/`active_patches[c]` + schema-defined per-component watermark policy + strictly module-fatal Tier-4 abort (`D2`), first-class `ltc.measure`/`ltc.reset`/`ltc.barrier` + multi-block `cf.cond_br` + `pbc_circuit_v2` (`D3`), `sim_audit_log_v2` cultivation observability + optional bounded bank guardrail (`D4`), F8 hazard upgrades + optional `study_report_v2` schema (`D5`), and explicit non-goals/qLDPC boundary (`D6`). Optional next empirical gate on frozen `v0.3.0`: Track 2C cross-modality stress study prior to slicing v2.0 implementation or external publication.
 
 ## Known Limits & Deferred to `v1.1` / `v2.0` (With `qSink`)
 
