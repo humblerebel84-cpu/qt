@@ -26,8 +26,23 @@ from qt_ltc.core.model import (
     StallModel,
     TemplateEntry,
 )
+from qt_ltc.core.versioning import (
+    CONTRACT_VERSIONS,
+    DEFAULT_CONTRACT_VERSION,
+    ContractVersion,
+    VersionMarker,
+    check_contract_version_markers,
+    detect_json_version_markers,
+    detect_mlir_version_markers,
+    detect_qir_version_markers,
+    slice1a_unenabled_error,
+)
 from qt_ltc.qir.bitcode_bridge import normalize_bitcode_to_ir
-from qt_ltc.verifier.engine import verify_artifacts
+from qt_ltc.verifier.engine import (
+    validate_hardware_map_v2_schema,
+    validate_witness_bundle_v2_schema,
+    verify_artifacts,
+)
 
 _BITCODE_MAGIC_HEADERS = (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
 
@@ -210,6 +225,113 @@ def _emit_frontend_error(
     return 2
 
 
+def _add_contract_version_arg(parser: _SafeArgumentParser) -> None:
+    parser.add_argument(
+        "--contract-version",
+        choices=CONTRACT_VERSIONS,
+        default=DEFAULT_CONTRACT_VERSION,
+        dest="contract_version",
+        help="Logical Timing Contract version (default: 1.0; opt-in 2.0).",
+    )
+
+
+def _emit_version_error(exc: LtcError, *, as_json: bool) -> int:
+    res = VerificationResult(passed=False, diagnostics=exc.diagnostics)
+    _emit_result(res, as_json=as_json)
+    return 1
+
+
+def _emit_v2_error(exc: LtcError, *, as_json: bool) -> int:
+    res = VerificationResult(passed=False, diagnostics=exc.diagnostics)
+    _emit_result(res, as_json=as_json)
+    if any(d.code == ErrorCode.CLI_IO_ERROR for d in exc.diagnostics):
+        return 2
+    return 1
+
+
+def _try_json_markers_v1(path: Path | None) -> tuple[VersionMarker, ...]:
+    """Peek at a JSON file in v1.0 mode using legacy-permissive parsing so non-finite constants cannot mask v2 markers."""
+    if path is None or not path.is_file():
+        return ()
+    try:
+        text = path.read_text(encoding="utf-8")
+        raw: Any = json.loads(text)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        OverflowError,
+        RecursionError,
+    ):
+        return ()
+    return detect_json_version_markers(raw, source=str(path))
+
+
+def _try_replay_json_markers_v1(path: Path | None) -> tuple[VersionMarker, ...]:
+    """Peek at a .json or .jsonl replay file in v1.0 mode using legacy-permissive parsing."""
+    if path is None or not path.is_file():
+        return ()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ()
+    try:
+        raw: Any = json.loads(text)
+    except (json.JSONDecodeError, ValueError, OverflowError, RecursionError):
+        markers: list[VersionMarker] = []
+        for idx, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                rec: Any = json.loads(stripped)
+            except (json.JSONDecodeError, ValueError, OverflowError, RecursionError):
+                continue
+            markers.extend(detect_json_version_markers(rec, source=f"{path}:{idx}"))
+        return tuple(markers)
+    return detect_json_version_markers(raw, source=str(path))
+
+
+def _read_json_v2_any(path: Path, label: str) -> Any:
+    """Parse a JSON file in v2.0 mode, mapping syntax, non-finite, and nesting errors to SCHEMA_VALIDATION_FAILED."""
+    text = _read_text_safe(path, label)
+    try:
+        return json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
+        raise _schema_error(
+            f"Malformed {label} JSON: {exc}",
+            location=str(path),
+        ) from exc
+
+
+def _read_replay_json_v2(path: Path) -> list[Any]:
+    """Parse a .json or .jsonl replay file strictly (rejecting non-finite constants)."""
+    text = _read_text_safe(path, "--replay")
+    if path.suffix.lower() == ".jsonl":
+        items: list[Any] = []
+        for idx, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                items.append(json.loads(stripped, parse_constant=_reject_json_constant))
+            except (json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
+                raise _schema_error(
+                    f"Malformed --replay JSONL line {idx}: {exc}",
+                    location=f"{path}:{idx}",
+                ) from exc
+        return items
+    try:
+        loaded: Any = json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
+        raise _schema_error(
+            f"Malformed --replay JSON: {exc}",
+            location=str(path),
+        ) from exc
+    return [loaded]
+
+
 def _build_parser() -> _SafeArgumentParser:
     parser = _SafeArgumentParser(
         prog="qt-ltc",
@@ -242,6 +364,7 @@ def _build_parser() -> _SafeArgumentParser:
         dest="as_json",
         help="Emit structured JSON verification output",
     )
+    _add_contract_version_arg(verify_cmd)
 
     synth_cmd = sub.add_parser(
         "synth-lut",
@@ -356,6 +479,7 @@ def _build_parser() -> _SafeArgumentParser:
         dest="as_json",
         help="Emit structured JSON admission output",
     )
+    _add_contract_version_arg(admit_cmd)
 
     sim_cmd = sub.add_parser(
         "sim",
@@ -463,6 +587,7 @@ def _build_parser() -> _SafeArgumentParser:
         dest="as_json",
         help="Emit structured JSON output to stdout",
     )
+    _add_contract_version_arg(sim_cmd)
 
     compile_cmd = sub.add_parser(
         "compile",
@@ -507,6 +632,7 @@ def _build_parser() -> _SafeArgumentParser:
         dest="as_json",
         help="Emit structured JSON compile output to stdout",
     )
+    _add_contract_version_arg(compile_cmd)
     return parser
 
 
@@ -691,7 +817,7 @@ def _read_json_any(path: Path, label: str) -> Any:
     text = _read_text_safe(path, label)
     try:
         return json.loads(text, parse_constant=_reject_json_constant)
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
         raise _schema_error(
             f"Malformed {label} JSON: {exc}",
             location=str(path),
@@ -1382,6 +1508,7 @@ def _run_admit(args: argparse.Namespace) -> int:
     out_dir: Path = args.out_dir
     as_json: bool = args.as_json
     artifact_scope = cast(Any, args.artifact_scope)
+    contract_version = cast(ContractVersion, args.contract_version)
 
     try:
         for label, path in (
@@ -1399,11 +1526,36 @@ def _run_admit(args: argparse.Namespace) -> int:
                     location=str(path),
                 )
         circuit_text = _read_text_safe(circuit_path, "--circuit")
+        if contract_version == "2.0":
+            catalog_raw_v2 = _read_json_v2_any(catalog_path, "--catalog")
+            budget_raw_v2 = _read_json_v2_any(budget_path, "--budget")
+            policy_raw_v2 = _read_json_v2_any(policy_path, "--policy")
+            stall_raw_v2 = _read_json_v2_any(stall_path, "--stall")
+            markers_v2: list[VersionMarker] = []
+            markers_v2.extend(detect_mlir_version_markers(circuit_text, source=str(circuit_path)))
+            for m_path, m_obj in (
+                (catalog_path, catalog_raw_v2),
+                (budget_path, budget_raw_v2),
+                (policy_path, policy_raw_v2),
+                (stall_path, stall_raw_v2),
+            ):
+                markers_v2.extend(detect_json_version_markers(m_obj, source=str(m_path)))
+            check_contract_version_markers("2.0", markers_v2)
+            raise slice1a_unenabled_error("admit", target_slice="Slice 1B")
+
+        markers_v1: list[VersionMarker] = []
+        markers_v1.extend(detect_mlir_version_markers(circuit_text, source=str(circuit_path)))
+        for p_v1 in (catalog_path, budget_path, policy_path, stall_path):
+            markers_v1.extend(_try_json_markers_v1(p_v1))
+        check_contract_version_markers("1.0", markers_v1)
+
         catalog_raw = _read_json_any(catalog_path, "--catalog")
         budget_raw = _read_json_object(budget_path, "--budget")
         policy_raw = _read_json_object(policy_path, "--policy")
         stall_raw = _read_json_object(stall_path, "--stall")
     except LtcError as exc:
+        if contract_version == "2.0":
+            return _emit_v2_error(exc, as_json=as_json)
         return _emit_admit_exception(exc, as_json=as_json)
 
     try:
@@ -1584,6 +1736,7 @@ def _run_sim(args: argparse.Namespace) -> int:
     max_cycles: int | None = args.max_cycles
     out_path: Path | None = args.out
     as_json: bool = args.as_json
+    contract_version = cast(ContractVersion, args.contract_version)
 
     try:
         for label, path in (
@@ -1635,10 +1788,60 @@ def _run_sim(args: argparse.Namespace) -> int:
                 )
 
         mlir_text = _read_text_safe(ir_path, "--ir")
+        if contract_version == "2.0":
+            witness_raw_v2 = _read_json_v2_any(witness_path, "--witness")
+            sim_markers_v2: list[VersionMarker] = []
+            sim_markers_v2.extend(detect_mlir_version_markers(mlir_text, source=str(ir_path)))
+            sim_markers_v2.extend(
+                detect_json_version_markers(witness_raw_v2, source=str(witness_path))
+            )
+            for opt_label, opt_path in (
+                ("--replay-meta", replay_meta_path),
+                ("--latency-model", latency_model_path),
+                ("--cultivation-model", cultivation_model_path),
+                ("--stress-events", stress_events_path),
+            ):
+                if opt_path is not None:
+                    opt_obj = _read_json_v2_any(opt_path, opt_label)
+                    sim_markers_v2.extend(
+                        detect_json_version_markers(opt_obj, source=str(opt_path))
+                    )
+            if replay_path is not None and replay_path.suffix.lower() != ".b8":
+                for replay_obj in _read_replay_json_v2(replay_path):
+                    sim_markers_v2.extend(
+                        detect_json_version_markers(replay_obj, source=str(replay_path))
+                    )
+            check_contract_version_markers("2.0", sim_markers_v2)
+            if not isinstance(witness_raw_v2, dict):
+                raise _schema_error(
+                    "Witness JSON top-level value must be an object",
+                    location=str(witness_path),
+                    expected="object",
+                    actual=type(witness_raw_v2).__name__,
+                )
+            wit_v2_diag = validate_witness_bundle_v2_schema(cast(dict[str, object], witness_raw_v2))
+            if wit_v2_diag is not None:
+                raise LtcError(wit_v2_diag)
+            raise slice1a_unenabled_error("sim", target_slice="Slice 1C")
+
+        sim_markers_v1: list[VersionMarker] = []
+        sim_markers_v1.extend(detect_mlir_version_markers(mlir_text, source=str(ir_path)))
+        for p_opt in (
+            witness_path,
+            replay_meta_path,
+            latency_model_path,
+            cultivation_model_path,
+            stress_events_path,
+        ):
+            sim_markers_v1.extend(_try_json_markers_v1(p_opt))
+        if replay_path is not None and replay_path.suffix.lower() != ".b8":
+            sim_markers_v1.extend(_try_replay_json_markers_v1(replay_path))
+        check_contract_version_markers("1.0", sim_markers_v1)
+
         witness_text = _read_text_safe(witness_path, "--witness")
         try:
             witness_obj = json.loads(witness_text)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
             raise LtcError.create(
                 ErrorCode.SCHEMA_VALIDATION_FAILED,
                 "CLI_SCHEMA",
@@ -1857,8 +2060,12 @@ def _run_sim(args: argparse.Namespace) -> int:
             )
         return 0 if replay_summary.shots_invariant_violation == 0 else 1
     except LtcError as exc:
+        if contract_version == "2.0":
+            return _emit_v2_error(exc, as_json=as_json)
+        if any(d.code == ErrorCode.VERSION_UNSUPPORTED for d in exc.diagnostics):
+            return _emit_version_error(exc, as_json=as_json)
         return _emit_sim_error(exc, as_json=as_json)
-    except (ValueError, TypeError, OverflowError) as exc:
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
         err = LtcError.create(
             ErrorCode.CLI_IO_ERROR,
             "CLI_IO",
@@ -1884,6 +2091,7 @@ def _run_compile(args: argparse.Namespace) -> int:
     hw_map_path: Path = args.hw_map
     out_dir: Path = args.out_dir
     as_json: bool = args.as_json
+    contract_version = cast(ContractVersion, args.contract_version)
 
     try:
         for label, path in (
@@ -1899,6 +2107,39 @@ def _run_compile(args: argparse.Namespace) -> int:
                     f"{label} file not found: {path}",
                     location=str(path),
                 )
+
+        if contract_version == "2.0":
+            hw_map_raw_v2 = _read_json_v2_any(hw_map_path, "--hw-map")
+            compile_markers_v2: list[VersionMarker] = list(
+                detect_json_version_markers(hw_map_raw_v2, source=str(hw_map_path))
+            )
+            if pbc_path is not None:
+                pbc_raw_v2 = _read_json_v2_any(pbc_path, "--pbc")
+                compile_markers_v2.extend(
+                    detect_json_version_markers(pbc_raw_v2, source=str(pbc_path))
+                )
+            elif qasm_path is not None:
+                _ = _read_text_safe(qasm_path, "--qasm")
+            else:
+                assert qasm3_path is not None
+                _ = _read_text_safe(qasm3_path, "--qasm3")
+            check_contract_version_markers("2.0", compile_markers_v2)
+            if not isinstance(hw_map_raw_v2, dict):
+                raise _schema_error(
+                    "--hw-map JSON top-level value must be an object",
+                    location=str(hw_map_path),
+                    expected="object",
+                    actual=type(hw_map_raw_v2).__name__,
+                )
+            hw_v2_diags = validate_hardware_map_v2_schema(cast(dict[str, object], hw_map_raw_v2))
+            if hw_v2_diags:
+                raise LtcError(hw_v2_diags[0], extra_diagnostics=hw_v2_diags[1:])
+            raise slice1a_unenabled_error("compile", target_slice="Slice 1B")
+
+        compile_markers_v1: list[VersionMarker] = []
+        compile_markers_v1.extend(_try_json_markers_v1(hw_map_path))
+        compile_markers_v1.extend(_try_json_markers_v1(pbc_path))
+        check_contract_version_markers("1.0", compile_markers_v1)
 
         hw_map = load_hardware_map_file(hw_map_path)
         if pbc_path is not None:
@@ -1924,6 +2165,10 @@ def _run_compile(args: argparse.Namespace) -> int:
                 manifest_source_provenance="qasm3_lowered",
             )
     except LtcError as exc:
+        if contract_version == "2.0":
+            return _emit_v2_error(exc, as_json=as_json)
+        if any(d.code == ErrorCode.VERSION_UNSUPPORTED for d in exc.diagnostics):
+            return _emit_version_error(exc, as_json=as_json)
         return _emit_io_error(exc, as_json=as_json)
     except FrontendError as exc:
         if isinstance(exc.__cause__, (OSError, UnicodeDecodeError, json.JSONDecodeError)):
@@ -2036,6 +2281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ir_path: Path = args.ir
         witness_path: Path | None = args.witness
         qir_path: Path | None = args.qir
+        contract_version = cast(ContractVersion, args.contract_version)
 
         for label, path in (("--ir", ir_path), ("--witness", witness_path), ("--qir", qir_path)):
             if path is not None and not path.is_file():
@@ -2075,7 +2321,51 @@ def main(argv: Sequence[str] | None = None) -> int:
                             f"--qir file {qir_path} is not valid UTF-8 text: {exc}",
                             location=str(qir_path),
                         ) from exc
+
+            verify_markers: list[VersionMarker] = []
+            verify_markers.extend(detect_mlir_version_markers(mlir_text, source=str(ir_path)))
+            if qir_text is not None and qir_path is not None:
+                verify_markers.extend(detect_qir_version_markers(qir_text, source=str(qir_path)))
+
+            if contract_version == "2.0":
+                witness_obj_v2: Any = None
+                if witness_text is not None and witness_path is not None:
+                    try:
+                        witness_obj_v2 = json.loads(
+                            witness_text, parse_constant=_reject_json_constant
+                        )
+                    except (json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
+                        raise _schema_error(
+                            f"Malformed witness JSON: {exc}",
+                            location=str(witness_path),
+                        ) from exc
+                    verify_markers.extend(
+                        detect_json_version_markers(witness_obj_v2, source=str(witness_path))
+                    )
+                check_contract_version_markers("2.0", verify_markers)
+                if witness_text is not None and witness_path is not None:
+                    if not isinstance(witness_obj_v2, dict):
+                        raise _schema_error(
+                            "Witness JSON top-level value must be an object",
+                            location=str(witness_path),
+                            expected="object",
+                            actual=type(witness_obj_v2).__name__,
+                        )
+                    wit_diag = validate_witness_bundle_v2_schema(
+                        cast(dict[str, object], witness_obj_v2)
+                    )
+                    if wit_diag is not None:
+                        raise LtcError(wit_diag)
+                raise slice1a_unenabled_error("verify", target_slice="Slice 1B")
+
+            if witness_path is not None:
+                verify_markers.extend(_try_json_markers_v1(witness_path))
+            check_contract_version_markers("1.0", verify_markers)
         except LtcError as exc:
+            if contract_version == "2.0":
+                return _emit_v2_error(exc, as_json=args.as_json)
+            if any(d.code == ErrorCode.VERSION_UNSUPPORTED for d in exc.diagnostics):
+                return _emit_version_error(exc, as_json=args.as_json)
             return _emit_io_error(exc, as_json=args.as_json)
 
         result = verify_artifacts(mlir_text, witness_text=witness_text, qir_text=qir_text)

@@ -9,6 +9,7 @@ from typing import cast
 
 from qt_ltc.cli.main import (
     _BITCODE_MAGIC_HEADERS,
+    _add_contract_version_arg,
     _atomic_write_bytes,
     _configure_stdio_utf8_lf,
     _diagnostics_payload,
@@ -19,6 +20,14 @@ from qt_ltc.cli.main import (
 )
 from qt_ltc.core.errors import ErrorCode, LtcError
 from qt_ltc.core.jcs_hash import JsonValue, canonicalize_jcs, sha256_bytes
+from qt_ltc.core.versioning import (
+    V1_QIR_PROJECTION_VERSION,
+    V2_QIR_PROJECTION_VERSION,
+    ContractVersion,
+    check_contract_version_markers,
+    detect_qir_version_markers,
+    slice1a_unenabled_error,
+)
 from qt_ltc.qir.bitcode_bridge import normalize_bitcode_to_ir
 from qt_ltc.qir.projector import extract_qir_bundle, projection_to_dict
 from qt_ltc.verifier import validate_qir_projection_schema
@@ -70,15 +79,24 @@ def _build_parser() -> _SafeArgumentParser:
         dest="as_json",
         help="Emit deterministic structured JSON output to stdout",
     )
+    _add_contract_version_arg(parser)
     return parser
 
 
-def _emit_error(exc: LtcError, *, as_json: bool) -> int:
+def _emit_error(
+    exc: LtcError,
+    *,
+    as_json: bool,
+    contract_version: ContractVersion = "1.0",
+) -> int:
     is_cli_io = any(d.code == ErrorCode.CLI_IO_ERROR for d in exc.diagnostics)
+    canon_label = (
+        V2_QIR_PROJECTION_VERSION if contract_version == "2.0" else V1_QIR_PROJECTION_VERSION
+    )
     if as_json:
         payload: dict[str, object] = {
             "status": "FAIL",
-            "qir_canonicalization": "qir_ltc_projection_jcs_v1",
+            "qir_canonicalization": canon_label,
             "diagnostics": _diagnostics_payload(exc.diagnostics),
         }
         _write_stdout(json.dumps(payload, indent=2, ensure_ascii=True) + "\n")
@@ -122,6 +140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     strip_witness_hash: bool = bool(args.strip_witness_hash)
     hash_only: bool = bool(args.hash_only)
     out_path: Path | None = args.out
+    contract_version = cast(ContractVersion, args.contract_version)
 
     try:
         in_path = _resolve_input_path(args)
@@ -146,6 +165,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"QIR input file {in_path} is not valid UTF-8 text: {exc}",
                     location=str(in_path),
                 ) from exc
+
+        qir_markers = detect_qir_version_markers(llvm_text, source=str(in_path))
+        check_contract_version_markers(contract_version, qir_markers)
+        if contract_version == "2.0":
+            raise slice1a_unenabled_error("qir-canonical", target_slice="Slice 1B")
 
         bundle = extract_qir_bundle(llvm_text)
         base_projection = projection_to_dict(bundle.projection)
@@ -199,7 +223,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_stdout(qir_hash + "\n")
         return 0
     except LtcError as exc:
-        return _emit_error(exc, as_json=as_json)
+        return _emit_error(exc, as_json=as_json, contract_version=contract_version)
 
 
 if __name__ == "__main__":

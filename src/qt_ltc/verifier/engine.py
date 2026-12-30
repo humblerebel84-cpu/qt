@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, validators
 from jsonschema.exceptions import SchemaError, ValidationError
 from referencing.exceptions import Unresolvable as ReferencingUnresolvable
 
@@ -21,21 +21,43 @@ from qt_ltc.verifier.checks_witness import check_witness_invariants
 if TYPE_CHECKING:
     from qt_ltc.qir.model import QirModuleBundle
 
-_MAX_VALIDATOR_CACHE = 8
+_MAX_VALIDATOR_CACHE = 16
 _VALIDATOR_CACHE: dict[str, Draft202012Validator] = {}
 
 
-def _compile_validator(digest: str, raw_text: str) -> Draft202012Validator:
-    cached = _VALIDATOR_CACHE.get(digest)
+def _is_plain_json_integer(_checker: object, instance: object) -> bool:
+    return isinstance(instance, int) and not isinstance(instance, bool)
+
+
+_STRICT_INT_TYPE_CHECKER = Draft202012Validator.TYPE_CHECKER.redefine(
+    "integer", _is_plain_json_integer
+)
+_STRICT_INT_VALIDATOR_CLS: type[Draft202012Validator] = cast(
+    type[Draft202012Validator],
+    cast(Any, validators).extend(Draft202012Validator, type_checker=_STRICT_INT_TYPE_CHECKER),
+)
+
+
+def _compile_validator(
+    digest: str,
+    raw_text: str,
+    *,
+    strict_int: bool = False,
+) -> Draft202012Validator:
+    cache_key = f"strict:{digest}" if strict_int else digest
+    cached = _VALIDATOR_CACHE.get(cache_key)
     if cached is not None:
         return cached
     raw: Any = json.loads(raw_text)
     Draft202012Validator.check_schema(raw)
-    validator = Draft202012Validator(raw)
+    validator_cls: type[Draft202012Validator] = (
+        _STRICT_INT_VALIDATOR_CLS if strict_int else Draft202012Validator
+    )
+    validator = validator_cls(raw)
     if len(_VALIDATOR_CACHE) >= _MAX_VALIDATOR_CACHE:
         oldest_key = next(iter(_VALIDATOR_CACHE))
         del _VALIDATOR_CACHE[oldest_key]
-    _VALIDATOR_CACHE[digest] = validator
+    _VALIDATOR_CACHE[cache_key] = validator
     return validator
 
 
@@ -55,10 +77,12 @@ def _load_schema_text(schema_name: str, explicit_path: Path | None) -> str:
 def _load_schema_validator(
     schema_name: str,
     explicit_path: Path | None,
+    *,
+    strict_int: bool = False,
 ) -> Draft202012Validator:
     raw_text = _load_schema_text(schema_name, explicit_path)
     digest = sha256_bytes(raw_text.encode("utf-8"))
-    return _compile_validator(digest, raw_text)
+    return _compile_validator(digest, raw_text, strict_int=strict_int)
 
 
 def _load_stamped_qir_validator(explicit_path: Path | None) -> Draft202012Validator:
@@ -86,6 +110,31 @@ def _load_stamped_qir_validator(explicit_path: Path | None) -> Draft202012Valida
     return _compile_validator(digest, stamped_text)
 
 
+def _load_stamped_qir_v2_validator(explicit_path: Path | None) -> Draft202012Validator:
+    raw_text = _load_schema_text("qir_projection_v2.schema.json", explicit_path)
+    raw_obj: Any = json.loads(raw_text)
+    if isinstance(raw_obj, dict):
+        props = raw_obj.get("properties")
+        if isinstance(props, dict):
+            meta = props.get("module_metadata")
+            if isinstance(meta, dict):
+                meta_props = meta.get("properties")
+                if isinstance(meta_props, dict):
+                    admitted = meta_props.get("admitted_v2")
+                    if isinstance(admitted, dict):
+                        items = admitted.get("prefixItems")
+                        if isinstance(items, list) and len(items) == 9:
+                            items[8] = {
+                                "anyOf": [
+                                    {"const": ""},
+                                    {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                                ]
+                            }
+    stamped_text = json.dumps(raw_obj, sort_keys=True, separators=(",", ":"))
+    digest = sha256_bytes(stamped_text.encode("utf-8"))
+    return _compile_validator(digest, stamped_text, strict_int=True)
+
+
 def _validate_with_schema(
     payload: Any,
     *,
@@ -93,12 +142,13 @@ def _validate_with_schema(
     explicit_path: Path | None,
     root_loc: str,
     validator_override: Draft202012Validator | None = None,
+    strict_int: bool = False,
 ) -> Diagnostic | None:
     try:
         validator = (
             validator_override
             if validator_override is not None
-            else _load_schema_validator(schema_name, explicit_path)
+            else _load_schema_validator(schema_name, explicit_path, strict_int=strict_int)
         )
     except (OSError, ModuleNotFoundError, TypeError) as exc:
         return Diagnostic(
@@ -286,6 +336,121 @@ def validate_hardware_map_schema(
     return tuple(diags)
 
 
+def validate_hardware_map_v2_schema(
+    payload: Mapping[str, object],
+    *,
+    schema_path: Path | None = None,
+) -> tuple[Diagnostic, ...]:
+    """Validate a hardware_map_v2 dictionary against hardware_map_v2.schema.json."""
+    bad_float_loc = _find_nonfinite_float_path(payload, "hardware_map_v2")
+    if bad_float_loc is not None:
+        return (
+            Diagnostic(
+                code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+                invariant="SCHEMA",
+                message="Non-finite float value is forbidden in hardware_map_v2",
+                location=bad_float_loc,
+            ),
+        )
+    diag = _validate_with_schema(
+        payload,
+        schema_name="hardware_map_v2.schema.json",
+        explicit_path=schema_path,
+        root_loc="hardware_map_v2",
+        strict_int=True,
+    )
+    diags = [] if diag is None else [diag]
+    if isinstance(payload, Mapping):
+        target_d = payload.get("target_distance")
+        seam_d = payload.get("seam_d")
+        target_ok = isinstance(target_d, int) and not isinstance(target_d, bool)
+        seam_ok = isinstance(seam_d, int) and not isinstance(seam_d, bool)
+        if target_ok and seam_ok and seam_d != target_d:
+            diags.append(
+                Diagnostic(
+                    code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+                    invariant="SCHEMA",
+                    message=(
+                        f"hardware_map_v2.seam_d ({seam_d}) must equal target_distance ({target_d})"
+                    ),
+                    location="hardware_map_v2.seam_d",
+                )
+            )
+    return tuple(diags)
+
+
+def validate_witness_bundle_v2_schema(
+    witness: Mapping[str, object],
+    *,
+    schema_path: Path | None = None,
+) -> Diagnostic | None:
+    """Validate a witness_bundle_v2 dictionary against witness_bundle_v2.schema.json."""
+    bad_float_loc = _find_nonfinite_float_path(witness, "witness_v2")
+    if bad_float_loc is not None:
+        return Diagnostic(
+            code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+            invariant="SCHEMA",
+            message="Non-finite float value is forbidden in witness_bundle_v2",
+            location=bad_float_loc,
+        )
+    return _validate_with_schema(
+        witness,
+        schema_name="witness_bundle_v2.schema.json",
+        explicit_path=schema_path,
+        root_loc="witness_v2",
+        strict_int=True,
+    )
+
+
+def validate_qir_projection_v2_schema(
+    projection: Mapping[str, object],
+    *,
+    schema_path: Path | None = None,
+    allow_stamped_witness_hash: bool = False,
+) -> Diagnostic | None:
+    """Validate a QIR projection v2 dictionary against qir_projection_v2.schema.json."""
+    bad_float_loc = _find_nonfinite_float_path(projection, "qir_v2.$")
+    if bad_float_loc is not None:
+        return Diagnostic(
+            code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+            invariant="SCHEMA",
+            message="Non-finite float value is forbidden in qir_projection_v2",
+            location=bad_float_loc,
+        )
+    if not allow_stamped_witness_hash:
+        return _validate_with_schema(
+            projection,
+            schema_name="qir_projection_v2.schema.json",
+            explicit_path=schema_path,
+            root_loc="qir_v2.$",
+            strict_int=True,
+        )
+    try:
+        override = _load_stamped_qir_v2_validator(schema_path)
+    except (OSError, ModuleNotFoundError, TypeError) as exc:
+        return Diagnostic(
+            code=ErrorCode.CLI_IO_ERROR,
+            invariant="IO",
+            message=f"Failed to read schema 'qir_projection_v2.schema.json': {exc}",
+            location="qir_v2.$",
+        )
+    except (SchemaError, json.JSONDecodeError, ValueError) as exc:
+        return Diagnostic(
+            code=ErrorCode.SCHEMA_VALIDATION_FAILED,
+            invariant="SCHEMA",
+            message=f"Invalid schema 'qir_projection_v2.schema.json': {exc}",
+            location="qir_v2.$",
+        )
+    return _validate_with_schema(
+        projection,
+        schema_name="qir_projection_v2.schema.json",
+        explicit_path=schema_path,
+        root_loc="qir_v2.$",
+        validator_override=override,
+        strict_int=True,
+    )
+
+
 def validate_qir_projection_schema(
     projection: Mapping[str, JsonValue],
     *,
@@ -437,7 +602,7 @@ def verify_artifacts(
     if witness_text is not None:
         try:
             loaded: Any = json.loads(witness_text, parse_constant=_reject_json_constant)
-        except (json.JSONDecodeError, ValueError) as exc:
+        except (json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
             return VerificationResult(
                 passed=False,
                 diagnostics=(

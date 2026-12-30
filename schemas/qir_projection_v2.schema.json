@@ -1,0 +1,1432 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qt-ltc.local/schemas/v2.0/qir_projection_v2.schema.json",
+  "title": "LTC v2.0 Canonical QIR Projection (qir_ltc_projection_jcs_v2)",
+  "description": "Closed default-deny JSON projection of a lowered ltc v2.0 QIR LLVM IR module prior to domain-separated RFC 8785 JCS + SHA-256 hashing (RFC §1.2, §1.4, §2.2, §2.4, §3.2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "projection_version",
+    "module_metadata",
+    "functions"
+  ],
+  "properties": {
+    "projection_version": {
+      "const": "qir_ltc_projection_jcs_v2"
+    },
+    "module_metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "profile",
+        "admitted_v2",
+        "components",
+        "policy",
+        "stall",
+        "envelope",
+        "template_lut"
+      ],
+      "properties": {
+        "version": {
+          "const": "2.0"
+        },
+        "profile": {
+          "description": "[profile_hash, d, tau_se_ns, t_io_ns, t_dec0_ns, D_hw_max_cyc]",
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "prefixItems": [
+            {
+              "$ref": "#/$defs/sha256Digest"
+            },
+            {
+              "$ref": "#/$defs/distanceInt"
+            },
+            {
+              "$ref": "#/$defs/safePosInt"
+            },
+            {
+              "$ref": "#/$defs/safeNonNegInt"
+            },
+            {
+              "$ref": "#/$defs/safeNonNegInt"
+            },
+            {
+              "$ref": "#/$defs/safePosInt"
+            }
+          ],
+          "items": false
+        },
+        "admitted_v2": {
+          "description": "9-slot exact mirror of #ltc.admitted_contract_v2 / !qir.ltc.admitted_v2 with slot [8] forced to blank literal '' before hashing.",
+          "type": "array",
+          "minItems": 9,
+          "maxItems": 9,
+          "prefixItems": [
+            {
+              "$ref": "#/$defs/sha256Digest"
+            },
+            {
+              "$ref": "#/$defs/distanceInt"
+            },
+            {
+              "$ref": "#/$defs/safeNonNegInt"
+            },
+            {
+              "$ref": "#/$defs/safePosInt"
+            },
+            {
+              "$ref": "#/$defs/safeNonNegInt"
+            },
+            {
+              "$ref": "#/$defs/safeNonNegInt"
+            },
+            {
+              "$ref": "#/$defs/safePosInt"
+            },
+            {
+              "$ref": "#/$defs/safeNonNegInt"
+            },
+            {
+              "const": ""
+            }
+          ],
+          "items": false
+        },
+        "components": {
+          "description": "Ordered array mirroring !qir.ltc.components (13 closed fields per component, with watermark_policy projected from !ltc.wm.<component_id>).",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/componentAdmittedV2"
+          }
+        },
+        "policy": {
+          "description": "[select, batch_commit, distill_trigger, watermark_pairs, f0_nominal, f_cross, f_discard, tau_coh_us, decay_model, link_rate_hz]",
+          "type": "array",
+          "minItems": 10,
+          "maxItems": 10,
+          "prefixItems": [
+            {
+              "type": "string",
+              "enum": [
+                "oldest_direct",
+                "freshest_direct"
+              ]
+            },
+            {
+              "type": "string",
+              "enum": [
+                "full_seam_batch",
+                "refill_seam_batch"
+              ]
+            },
+            {
+              "const": "async_below_watermark"
+            },
+            {
+              "$ref": "#/$defs/safeNonNegInt"
+            },
+            {
+              "type": "number",
+              "exclusiveMinimum": 0.25,
+              "maximum": 1.0
+            },
+            {
+              "type": "number",
+              "exclusiveMinimum": 0.25,
+              "maximum": 1.0
+            },
+            {
+              "type": "number",
+              "exclusiveMinimum": 0.25,
+              "maximum": 1.0
+            },
+            {
+              "type": "number",
+              "exclusiveMinimum": 0.0
+            },
+            {
+              "const": "depolarizing_0.25"
+            },
+            {
+              "type": "number",
+              "exclusiveMinimum": 0.0
+            }
+          ],
+          "items": false
+        },
+        "stall": {
+          "description": "[mode, W_max_cyc, gamma_timeout, gamma_stall, plugin_id, contention_group]",
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "prefixItems": [
+            {
+              "type": "string",
+              "enum": [
+                "prefill",
+                "timeout",
+                "correlated_queue_plugin"
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/safeNonNegInt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0.0,
+                  "maximum": 1.0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0.0,
+                  "maximum": 1.0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "items": false
+        },
+        "envelope": {
+          "description": "[k_max, k_resid, c_max, sorted_classes, reroute_mode, template_scope]",
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "prefixItems": [
+            {
+              "$ref": "#/$defs/safeNonNegInt"
+            },
+            {
+              "$ref": "#/$defs/safeNonNegInt"
+            },
+            {
+              "$ref": "#/$defs/safePosInt"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "ancilla",
+                  "coupler",
+                  "data"
+                ]
+              }
+            },
+            {
+              "type": "string",
+              "enum": [
+                "relocate_clean",
+                "deform_in_place"
+              ]
+            },
+            {
+              "const": "bulk_edge_corner"
+            }
+          ],
+          "items": false
+        },
+        "template_lut": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "kind",
+              "d_eff",
+              "w_cut",
+              "p_cyc",
+              "d_eps_drop",
+              "t_dec_ns"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/safeNonNegInt"
+              },
+              "kind": {
+                "type": "string",
+                "minLength": 1
+              },
+              "d_eff": {
+                "$ref": "#/$defs/distanceInt"
+              },
+              "w_cut": {
+                "$ref": "#/$defs/safePosInt"
+              },
+              "p_cyc": {
+                "type": "number",
+                "exclusiveMinimum": 0.0,
+                "maximum": 1.0
+              },
+              "d_eps_drop": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0
+              },
+              "t_dec_ns": {
+                "$ref": "#/$defs/safeNonNegInt"
+              }
+            }
+          }
+        }
+      }
+    },
+    "functions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "params",
+          "blocks"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "params": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/valueType"
+            }
+          },
+          "blocks": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "ops"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/safeNonNegInt"
+                },
+                "ops": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "$ref": "#/$defs/instruction"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
+    },
+    "safeNonNegInt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "safePosInt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "distanceInt": {
+      "type": "integer",
+      "minimum": 3,
+      "maximum": 9007199254740991
+    },
+    "safeSignedInt": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "lutSym": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_.$]*$",
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
+    },
+    "watermarkPolicy": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "const": "static_wc_v1_compat"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "alpha"
+          ],
+          "properties": {
+            "mode": {
+              "const": "slack_fraction"
+            },
+            "alpha": {
+              "type": "number",
+              "exclusiveMinimum": 0.0,
+              "exclusiveMaximum": 1.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "margin_eps"
+          ],
+          "properties": {
+            "mode": {
+              "const": "absolute_margin"
+            },
+            "margin_eps": {
+              "type": "number",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "componentAdmittedV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "component_id",
+        "active_patches",
+        "eps_max",
+        "eps_wc",
+        "eps_slack",
+        "T_prog_cyc",
+        "M_max",
+        "eps_fault_events",
+        "eps_tail_overflow",
+        "open_window_reserve",
+        "R_idle_static",
+        "watermark_policy",
+        "template_lut_sym"
+      ],
+      "properties": {
+        "component_id": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "active_patches": {
+          "$ref": "#/$defs/safePosInt"
+        },
+        "eps_max": {
+          "type": "number",
+          "exclusiveMinimum": 0.0
+        },
+        "eps_wc": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "eps_slack": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "T_prog_cyc": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "M_max": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "eps_fault_events": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "eps_tail_overflow": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "open_window_reserve": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "R_idle_static": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "watermark_policy": {
+          "$ref": "#/$defs/watermarkPolicy"
+        },
+        "template_lut_sym": {
+          "$ref": "#/$defs/lutSym"
+        }
+      }
+    },
+    "suffixEntryV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "component_id",
+        "eps_suffix"
+      ],
+      "properties": {
+        "component_id": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "eps_suffix": {
+          "type": "number",
+          "minimum": 0.0
+        }
+      }
+    },
+    "intType": {
+      "type": "string",
+      "enum": [
+        "i1",
+        "i8",
+        "i16",
+        "i32",
+        "i64"
+      ]
+    },
+    "scalarType": {
+      "type": "string",
+      "enum": [
+        "i1",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "f64"
+      ]
+    },
+    "valueType": {
+      "type": "string",
+      "enum": [
+        "i1",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "f64",
+        "ptr"
+      ]
+    },
+    "returnType": {
+      "type": "string",
+      "enum": [
+        "void",
+        "i1",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "f64",
+        "ptr"
+      ]
+    },
+    "ssaName": {
+      "type": "string",
+      "pattern": "^%[0-9]+$"
+    },
+    "operand": {
+      "type": "string",
+      "pattern": "^(%[0-9]+|const:i(1|8|16|32|64):-?[0-9]+|const:f64:0x[0-9a-f]{16}|const:ptr:null)$"
+    },
+    "ltcTagV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "branch",
+        "cyc",
+        "suffix",
+        "comp"
+      ],
+      "properties": {
+        "branch": {
+          "oneOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "prefixItems": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "pauli_deferred",
+                    "hard_barrier"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "const": "clifford_sinkable"
+                },
+                {
+                  "$ref": "#/$defs/safeNonNegInt"
+                }
+              ],
+              "items": false
+            }
+          ]
+        },
+        "cyc": {
+          "$ref": "#/$defs/safeNonNegInt"
+        },
+        "suffix": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/suffixEntryV2"
+          }
+        },
+        "comp": {
+          "$ref": "#/$defs/safeNonNegInt"
+        }
+      }
+    },
+    "instruction": {
+      "oneOf": [
+        {
+          "title": "Direct Non-Varargs Call",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "call"
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "callee",
+                "ret_ty"
+              ],
+              "properties": {
+                "callee": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "ret_ty": {
+                  "$ref": "#/$defs/returnType"
+                }
+              }
+            },
+            "res": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ssaName"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ltc": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ltcTagV2"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "title": "Alloca or Load",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "alloca",
+                "load"
+              ]
+            },
+            "args": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ty",
+                "align"
+              ],
+              "properties": {
+                "ty": {
+                  "$ref": "#/$defs/valueType"
+                },
+                "align": {
+                  "$ref": "#/$defs/safePosInt"
+                }
+              }
+            },
+            "res": {
+              "$ref": "#/$defs/ssaName"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Store",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "store"
+            },
+            "args": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ty",
+                "align"
+              ],
+              "properties": {
+                "ty": {
+                  "$ref": "#/$defs/valueType"
+                },
+                "align": {
+                  "$ref": "#/$defs/safePosInt"
+                }
+              }
+            },
+            "res": {
+              "type": "null"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Binary Integer ALU",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "add",
+                "sub",
+                "mul",
+                "udiv",
+                "sdiv",
+                "urem",
+                "srem",
+                "shl",
+                "lshr",
+                "ashr",
+                "and",
+                "or",
+                "xor"
+              ]
+            },
+            "args": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ty"
+              ],
+              "properties": {
+                "ty": {
+                  "$ref": "#/$defs/intType"
+                }
+              }
+            },
+            "res": {
+              "$ref": "#/$defs/ssaName"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Binary Float ALU (strict IEEE-754; frem prohibited)",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "fadd",
+                "fsub",
+                "fmul",
+                "fdiv"
+              ]
+            },
+            "args": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ty"
+              ],
+              "properties": {
+                "ty": {
+                  "const": "f64"
+                }
+              }
+            },
+            "res": {
+              "$ref": "#/$defs/ssaName"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Unary Float Negation",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "fneg"
+            },
+            "args": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ty"
+              ],
+              "properties": {
+                "ty": {
+                  "const": "f64"
+                }
+              }
+            },
+            "res": {
+              "$ref": "#/$defs/ssaName"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Integer Compare",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "icmp"
+            },
+            "args": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "pred",
+                "ty"
+              ],
+              "properties": {
+                "pred": {
+                  "type": "string",
+                  "enum": [
+                    "eq",
+                    "ne",
+                    "ugt",
+                    "uge",
+                    "ult",
+                    "ule",
+                    "sgt",
+                    "sge",
+                    "slt",
+                    "sle"
+                  ]
+                },
+                "ty": {
+                  "type": "string",
+                  "enum": [
+                    "i1",
+                    "i8",
+                    "i16",
+                    "i32",
+                    "i64",
+                    "ptr"
+                  ]
+                }
+              }
+            },
+            "res": {
+              "$ref": "#/$defs/ssaName"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Float Compare",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "fcmp"
+            },
+            "args": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "pred",
+                "ty"
+              ],
+              "properties": {
+                "pred": {
+                  "type": "string",
+                  "enum": [
+                    "false",
+                    "oeq",
+                    "ogt",
+                    "oge",
+                    "olt",
+                    "ole",
+                    "one",
+                    "ord",
+                    "ueq",
+                    "ugt",
+                    "uge",
+                    "ult",
+                    "ule",
+                    "une",
+                    "uno",
+                    "true"
+                  ]
+                },
+                "ty": {
+                  "const": "f64"
+                }
+              }
+            },
+            "res": {
+              "$ref": "#/$defs/ssaName"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Select",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "select"
+            },
+            "args": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ty"
+              ],
+              "properties": {
+                "ty": {
+                  "$ref": "#/$defs/valueType"
+                }
+              }
+            },
+            "res": {
+              "$ref": "#/$defs/ssaName"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Scalar Cast",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "zext",
+                "sext",
+                "trunc",
+                "sitofp",
+                "uitofp",
+                "fptosi",
+                "fptoui"
+              ]
+            },
+            "args": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "src_ty",
+                "dst_ty"
+              ],
+              "properties": {
+                "src_ty": {
+                  "$ref": "#/$defs/scalarType"
+                },
+                "dst_ty": {
+                  "$ref": "#/$defs/scalarType"
+                }
+              }
+            },
+            "res": {
+              "$ref": "#/$defs/ssaName"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Phi Node",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "phi"
+            },
+            "args": {
+              "type": "array",
+              "maxItems": 0
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ty",
+                "in"
+              ],
+              "properties": {
+                "ty": {
+                  "$ref": "#/$defs/valueType"
+                },
+                "in": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "prefixItems": [
+                      {
+                        "$ref": "#/$defs/safeNonNegInt"
+                      },
+                      {
+                        "$ref": "#/$defs/operand"
+                      }
+                    ],
+                    "items": false
+                  }
+                }
+              }
+            },
+            "res": {
+              "$ref": "#/$defs/ssaName"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Unconditional Branch",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "br"
+            },
+            "args": {
+              "type": "array",
+              "maxItems": 0
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "targets"
+              ],
+              "properties": {
+                "targets": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 1,
+                  "items": {
+                    "$ref": "#/$defs/safeNonNegInt"
+                  }
+                }
+              }
+            },
+            "res": {
+              "type": "null"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Conditional Branch",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "br_cond"
+            },
+            "args": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "targets"
+              ],
+              "properties": {
+                "targets": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {
+                    "$ref": "#/$defs/safeNonNegInt"
+                  }
+                }
+              }
+            },
+            "res": {
+              "type": "null"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Switch",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "switch"
+            },
+            "args": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ty",
+                "default",
+                "cases"
+              ],
+              "properties": {
+                "ty": {
+                  "$ref": "#/$defs/intType"
+                },
+                "default": {
+                  "$ref": "#/$defs/safeNonNegInt"
+                },
+                "cases": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "prefixItems": [
+                      {
+                        "$ref": "#/$defs/safeSignedInt"
+                      },
+                      {
+                        "$ref": "#/$defs/safeNonNegInt"
+                      }
+                    ],
+                    "items": false
+                  }
+                }
+              }
+            },
+            "res": {
+              "type": "null"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "title": "Return",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "args",
+            "attrs",
+            "res",
+            "ltc"
+          ],
+          "properties": {
+            "op": {
+              "const": "ret"
+            },
+            "args": {
+              "type": "array",
+              "minItems": 0,
+              "maxItems": 1,
+              "items": {
+                "$ref": "#/$defs/operand"
+              }
+            },
+            "attrs": {
+              "type": "null"
+            },
+            "res": {
+              "type": "null"
+            },
+            "ltc": {
+              "type": "null"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
