@@ -6,6 +6,8 @@ A machine-checkable Logical Timing Contract (`ltc` v1.0) verifier, canonicalizer
 
 **`v0.3.0` baseline (Milestones M0–M5 + `ADR-016`–`ADR-022` + Track 1 Willow latency study + Track 2A cultivation stress model + Track 2B OpenQASM 3.0 frontend).** Lint, formatting, strict typing, unit/conformance/property tests, determinism/V10 checks, and packaged wheel smoke checks are enforced in CI on Linux and Windows.
 
+Merged on `main` alongside the frozen `v0.3.0` code/schema baseline (`ltc` v1.0 contract, **8** frozen Draft 2020-12 schemas): Track 1 (Willow latency study), Track 2A (Willow cultivation stress model and empirical sweep), Track 2B (constrained OpenQASM 3.0 frontend), Track 2C (cross-modality stress study), and Track 3 (`ltc` v2.0 design-only RFC, [RFC_LTC_V2.md](docs/RFC_LTC_V2.md); implementation not yet started).
+
 Implemented through `v0.3.0`:
 - `ltc v1.0` MLIR verification (`V1`–`V10c` invariants) and default-deny `qir_ltc_projection_jcs_v1` QIR projection across **8** Draft 2020-12 JSON schemas (`profile_fingerprint`, `template_lut`, `witness_bundle`, `qir_projection`, `sim_audit_log`, `sim_stress_trace`, `pbc_circuit`, and `hardware_map`)
 - Deterministic MLIR canonicalization and dual-hash cryptographic witnessing (`verified_ir_hash`, `verified_qir_hash`, `witness_hash`)
@@ -19,9 +21,13 @@ Implemented through `v0.3.0`:
 - Magic-state cultivation post-selection & retry stress model (`ADR-021`, Track 2A): opt-in pure-stdlib `CultivationModel` and `qt-ltc sim --cultivation-model` gating `ltc.t_inject` launches with parallel-factory `Tier1DiscardEvent` rotation accounting, single-debit hazard conservation, module-fatal `CULTIVATION_WAIT_TIMEOUT` aborts, and zero changes to all 8 frozen schemas
 - Constrained OpenQASM 3.0 frontend (`ADR-022`, Track 2B, `src/qt_ltc/frontend/qasm3.py`): pure-stdlib, regex-free parser and `qt-ltc compile --qasm3` dispatch (keeping `--qasm` strictly OpenQASM 2.0) supporting scalar/array `qubit`/`bit`, `stdgates.inc`, block comments, and single-level `if (...) { ... }` blocks with Option `1A` provenance (omitting optional `source_provenance` in `.pbc.json` while recording `"qasm3_lowered"` in `compile_manifest_v1` and `--json` stdout) and a 6-file AST-isolated frontend boundary
 
-Benchmark provenance and external datasets:
+Benchmark provenance, empirical studies, and `ltc` v2.0 RFC:
 - Checked-in `tests/fixtures/sim/willow_schema_sample.*` and Step 3 benchmarks (`qft_3q`, `adder_4q`, `ising_3q`, `pbc_five_op`) are **synthetic** (hand-authored costs on Step 3 benchmarks; `SI1000` circuit noise is tied specifically to `qt-ltc synth-lut`).
-- Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repository (`<EXTERNAL_WILLOW_DIR>`). Track 1 (`v0.2.1`) consumes them via [run_track1_latency_study.py](scripts/run_track1_latency_study.py) against [willow_external_manifest.json](scripts/willow_external_manifest.json) (results in [TRACK1_WILLOW_LATENCY_STUDY.md](docs/TRACK1_WILLOW_LATENCY_STUDY.md)) rather than checking dataset artifacts into git.
+- Real Google Willow datasets (`10.5281/zenodo.13273331`) remain **strictly external** outside the repository (`<EXTERNAL_WILLOW_DIR>`) and are verified via [willow_external_manifest.json](scripts/willow_external_manifest.json) rather than checked into git:
+  - [TRACK1_WILLOW_LATENCY_STUDY.md](docs/TRACK1_WILLOW_LATENCY_STUDY.md) — Track 1 (`v0.2.1`) Google Willow `d=5`/`d=7` heavy-tail decoder latency sweep (`13` Part A static rows + `130` Part B replay cells at `1,000` shots/cell via [run_track1_latency_study.py](scripts/run_track1_latency_study.py); external dataset `10.5281/zenodo.13273331`, not checked into git)
+  - [TRACK2A_CULTIVATION_STUDY.md](docs/TRACK2A_CULTIVATION_STUDY.md) — Track 2A (`v0.3.0`, `ADR-021`) Google Willow `d=7` magic-state cultivation sweep (`134` study cells + `1` OpenQASM 3.0 parity cell at `1,000` shots/cell via [run_track2a_cultivation_study.py](scripts/run_track2a_cultivation_study.py); external dataset `10.5281/zenodo.13273331`, not checked into git)
+  - [TRACK2C_CROSS_MODALITY_STUDY.md](docs/TRACK2C_CROSS_MODALITY_STUDY.md) — Track 2C (`v0.3.0`) cross-modality stress study (`58` CI-self-contained core cells + `6` optional Willow `d=7` contrast cells + `120` static `V5` rows at `1,000` shots/cell via [run_track2c_cross_modality_study.py](scripts/run_track2c_cross_modality_study.py); Go verdict for `ltc` v2.0 `D1`–`D6`)
+  - [RFC_LTC_V2.md](docs/RFC_LTC_V2.md) — Track 3 design-only `ltc` v2.0 specification (`§1`–`§6` audited and merged on `main`; implementation not yet started)
 
 Known limits and deferred items (`v1.1+` / `v2.0`):
 - Runtime schedule executes as a sequential single-stream program under a module-global budget (`ADR-018`); parallel/partitioned per-component budgets (`eps_max[c]`, `active_patches[c]`) are deferred to a future `ltc` v2.0.
@@ -154,6 +160,10 @@ qir-canonical out/admitted/distributed_t_gadget_tail.bc --strip-witness-hash --o
 - [DECISIONS.md](docs/DECISIONS.md) — ADRs
 - [ROADMAP.md](docs/ROADMAP.md) — milestones M0–M5
 - [FIELD_SURVEY_2026.md](docs/FIELD_SURVEY_2026.md) — hardware/control landscape and post-`v0.1.0` priorities
+- [TRACK1_WILLOW_LATENCY_STUDY.md](docs/TRACK1_WILLOW_LATENCY_STUDY.md) — Track 1 external Willow `d=5`/`d=7` heavy-tail latency study (`v0.2.1`)
+- [TRACK2A_CULTIVATION_STUDY.md](docs/TRACK2A_CULTIVATION_STUDY.md) — Track 2A external Willow `d=7` cultivation sweep (`v0.3.0`, `ADR-021`)
+- [TRACK2C_CROSS_MODALITY_STUDY.md](docs/TRACK2C_CROSS_MODALITY_STUDY.md) — Track 2C cross-modality stress study (`v0.3.0`)
+- [RFC_LTC_V2.md](docs/RFC_LTC_V2.md) — Track 3 `ltc` v2.0 design-only RFC (§1–§6 audited; implementation not yet started)
 
 ## License
 
